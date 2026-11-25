@@ -14,6 +14,10 @@ def register_client_api(app, database, execute, verify_password,
 
     api = Blueprint("client_api", __name__)
 
+    # -----------------------------------------------------
+    # TABLES
+    # -----------------------------------------------------
+
     with database() as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS client_sessions (
@@ -36,6 +40,10 @@ def register_client_api(app, database, execute, verify_password,
             )
         """)
 
+    # -----------------------------------------------------
+    # GENERAL HELPERS
+    # -----------------------------------------------------
+
     def now():
         return datetime.now(timezone.utc).isoformat()
 
@@ -49,17 +57,24 @@ def register_client_api(app, database, execute, verify_password,
     def row_value(row, *names, default=None):
         if row is None:
             return default
-
         try:
             keys = row.keys()
         except Exception:
             keys = ()
-
         for name in names:
             if name in keys:
                 return row[name]
-
         return default
+
+    def bytes_value(row, key):
+        try:
+            return max(0, int(row_value(row, key, default=0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    # -----------------------------------------------------
+    # DEVICE IDENTITY
+    # -----------------------------------------------------
 
     def device_headers():
         device_id = request.headers.get(
@@ -72,7 +87,6 @@ def register_client_api(app, database, execute, verify_password,
                 + "|"
                 + (request.remote_addr or "")
             )
-
             device_id = "legacy-" + hashlib.sha256(
                 identity.encode()
             ).hexdigest()[:32]
@@ -88,6 +102,10 @@ def register_client_api(app, database, execute, verify_password,
         ip = request.remote_addr or ""
 
         return device_id, name, platform, ip
+
+    # -----------------------------------------------------
+    # ACCOUNT LOOKUPS
+    # -----------------------------------------------------
 
     def account_by_id(account_id):
         with database() as db:
@@ -106,7 +124,6 @@ def register_client_api(app, database, execute, verify_password,
             "max_devices",
             default=0
         )
-
         try:
             return max(0, int(value or 0))
         except (TypeError, ValueError):
@@ -116,12 +133,12 @@ def register_client_api(app, database, execute, verify_password,
         if not row:
             return False, "Account not found."
 
-        if str(row["status"]).lower() != "active":
+        if str(row_value(row, "status", default="")).lower() != "active":
             return False, "This account is not active."
 
         try:
             expiry = date.fromisoformat(
-                str(row["expires"])[:10]
+                str(row_value(row, "expires", default=""))[:10]
             )
         except Exception:
             return False, "The account expiry date is invalid."
@@ -129,7 +146,17 @@ def register_client_api(app, database, execute, verify_password,
         if expiry < date.today():
             return False, "This account has expired."
 
+        quota = bytes_value(row, "quota_bytes")
+        used = bytes_value(row, "traffic_used_bytes")
+
+        if quota > 0 and used >= quota:
+            return False, "This account has reached its data quota."
+
         return True, None
+
+    # -----------------------------------------------------
+    # DEVICE MANAGEMENT
+    # -----------------------------------------------------
 
     def device_list(account_id):
         with database() as db:
@@ -163,7 +190,6 @@ def register_client_api(app, database, execute, verify_password,
                 """,
                 (account_id,)
             ).fetchall()
-
         return len(rows)
 
     def save_device(account_id):
@@ -188,9 +214,13 @@ def register_client_api(app, database, execute, verify_password,
 
         return device_id
 
+    # -----------------------------------------------------
+    # CUSTOMER PROFILE
+    # -----------------------------------------------------
+
     def profile_data(row):
         allowed, reason = account_status(row)
-        expiry_text = str(row["expires"])[:10]
+        expiry_text = str(row_value(row, "expires", default=""))[:10]
 
         try:
             days_left = (
@@ -202,6 +232,29 @@ def register_client_api(app, database, execute, verify_password,
         devices = device_list(row["id"])
         limit = account_limit(row)
 
+        quota_bytes = bytes_value(row, "quota_bytes")
+        used_bytes = bytes_value(row, "traffic_used_bytes")
+
+        unlimited = quota_bytes <= 0
+        remaining_bytes = (
+            None if unlimited
+            else max(0, quota_bytes - used_bytes)
+        )
+
+        used_gb = round(used_bytes / (1024 ** 3), 4)
+        limit_gb = (
+            0 if unlimited
+            else round(quota_bytes / (1024 ** 3), 4)
+        )
+        left_gb = (
+            None if unlimited
+            else round(remaining_bytes / (1024 ** 3), 4)
+        )
+        percentage = (
+            0 if unlimited or quota_bytes <= 0
+            else min(100, round(used_bytes / quota_bytes * 100, 2))
+        )
+
         return {
             "id": int(row["id"]),
             "name": str(row["username"]),
@@ -209,11 +262,17 @@ def register_client_api(app, database, execute, verify_password,
             "email": "",
             "status": str(row["status"]).lower(),
             "can_connect": allowed,
-            "unlimited": True,
-            "traffic_limit_gb": 0,
-            "traffic_used_gb": 0,
-            "traffic_left_gb": None,
-            "traffic_pct": 0,
+
+            "unlimited": unlimited,
+            "traffic_limit_gb": limit_gb,
+            "traffic_used_gb": used_gb,
+            "traffic_left_gb": left_gb,
+            "traffic_pct": percentage,
+
+            "quota_bytes": quota_bytes,
+            "traffic_used_bytes": used_bytes,
+            "traffic_left_bytes": remaining_bytes,
+
             "expires": expiry_text,
             "days_left": days_left,
             "ip_limit": limit,
@@ -224,6 +283,10 @@ def register_client_api(app, database, execute, verify_password,
             "sub_url": "",
             "owner": row_value(row, "creator_name", "owner")
         }
+
+    # -----------------------------------------------------
+    # CONFIGURATION OPTIONS
+    # -----------------------------------------------------
 
     def parse_bool(value, field_name):
         if isinstance(value, bool):
@@ -261,7 +324,9 @@ def register_client_api(app, database, execute, verify_password,
                 raise ValueError("Invalid proxy port.")
 
             if not 1 <= proxy_port <= 65535:
-                raise ValueError("Proxy port must be between 1 and 65535.")
+                raise ValueError(
+                    "Proxy port must be between 1 and 65535."
+                )
 
         return {
             "proxy": proxy,
@@ -269,6 +334,10 @@ def register_client_api(app, database, execute, verify_password,
             "payload": payload,
             "mux": mux
         }
+
+    # -----------------------------------------------------
+    # LINK DECODING
+    # -----------------------------------------------------
 
     def decode_base64(value):
         value = str(value or "").strip()
@@ -336,7 +405,6 @@ def register_client_api(app, database, execute, verify_password,
 
         try:
             result = decode_config(link)
-
             if isinstance(result, dict):
                 parsed.update(result)
         except Exception:
@@ -361,12 +429,10 @@ def register_client_api(app, database, execute, verify_password,
                 "port": uri.port or parsed.get("port", 0),
                 "name": unquote(uri.fragment) or "PRIME NET",
                 "transport": q(
-                    "type",
-                    parsed.get("transport", "tcp")
+                    "type", parsed.get("transport", "tcp")
                 ),
                 "security": q(
-                    "security",
-                    parsed.get("security", "none")
+                    "security", parsed.get("security", "none")
                 ),
                 "sni": q(
                     "sni",
@@ -377,26 +443,21 @@ def register_client_api(app, database, execute, verify_password,
                 "path": q("path", parsed.get("path", "")),
                 "host": q("host", parsed.get("host", "")),
                 "serviceName": q(
-                    "serviceName",
-                    parsed.get("serviceName", "")
+                    "serviceName", parsed.get("serviceName", "")
                 ),
                 "mode": q("mode", parsed.get("mode", "")),
                 "flow": q("flow", parsed.get("flow", "")),
                 "encryption": q(
-                    "encryption",
-                    parsed.get("encryption", "none")
+                    "encryption", parsed.get("encryption", "none")
                 ),
                 "publicKey": q(
-                    "pbk",
-                    parsed.get("publicKey", "")
+                    "pbk", parsed.get("publicKey", "")
                 ),
                 "shortId": q(
-                    "sid",
-                    parsed.get("shortId", "")
+                    "sid", parsed.get("shortId", "")
                 ),
                 "spiderX": q(
-                    "spx",
-                    parsed.get("spiderX", "")
+                    "spx", parsed.get("spiderX", "")
                 )
             })
 
@@ -412,7 +473,6 @@ def register_client_api(app, database, execute, verify_password,
 
             if ":" not in user_info:
                 decoded_user = decode_base64(user_info)
-
                 if decoded_user and ":" in decoded_user:
                     user_info = decoded_user
 
@@ -421,7 +481,6 @@ def register_client_api(app, database, execute, verify_password,
             if not separator and uri.netloc:
                 raw_user = uri.netloc.split("@", 1)[0]
                 decoded_user = decode_base64(raw_user)
-
                 if ":" in decoded_user:
                     method, password = decoded_user.split(":", 1)
                     separator = True
@@ -437,25 +496,22 @@ def register_client_api(app, database, execute, verify_password,
                 "name": unquote(uri.fragment) or "PRIME NET",
                 "plugin": q("plugin", "")
             })
-
             return parsed
 
         raise ValueError("Unsupported VPN link format.")
 
+    # -----------------------------------------------------
+    # X RAY OUTBOUND BUILDER
+    # -----------------------------------------------------
+
     def normalise_transport(value):
         transport = str(value or "tcp").strip().lower()
-
         aliases = {
             "websocket": "ws",
             "web-socket": "ws",
             "http-upgrade": "httpupgrade",
-            "http_upgrade": "httpupgrade",
-            "tcp": "tcp",
-            "ws": "ws",
-            "grpc": "grpc",
-            "httpupgrade": "httpupgrade"
+            "http_upgrade": "httpupgrade"
         }
-
         return aliases.get(transport, transport)
 
     def build_outbound(link, parsed):
@@ -483,7 +539,9 @@ def register_client_api(app, database, execute, verify_password,
             )
 
         transport = normalise_transport(
-            parsed.get("transport") or parsed.get("network") or "tcp"
+            parsed.get("transport")
+            or parsed.get("network")
+            or "tcp"
         )
 
         security = str(
@@ -491,25 +549,16 @@ def register_client_api(app, database, execute, verify_password,
         ).strip().lower()
 
         supported_transports = (
-            "tcp",
-            "ws",
-            "grpc",
-            "httpupgrade"
+            "tcp", "ws", "grpc", "httpupgrade"
         )
 
         if transport not in supported_transports:
             raise ValueError(
-                "Unsupported transport: "
-                + transport
-                + ". Supported transports are TCP, WebSocket, "
-                  "gRPC and HTTPUpgrade."
+                "Unsupported transport: " + transport
             )
 
         if protocol not in (
-            "vless",
-            "vmess",
-            "trojan",
-            "shadowsocks"
+            "vless", "vmess", "trojan", "shadowsocks"
         ):
             raise ValueError(
                 "Unsupported VPN protocol: " + protocol
@@ -526,22 +575,18 @@ def register_client_api(app, database, execute, verify_password,
                     "This app configuration supports plain TCP "
                     "Shadowsocks only."
                 )
-
             if parsed.get("plugin"):
                 raise ValueError(
-                    "Shadowsocks plugins are not supported by this app configuration."
+                    "Shadowsocks plugins are not supported."
                 )
 
         if transport == "ws":
             ws_settings = {
                 "path": parsed.get("path") or "/"
             }
-
             host = str(parsed.get("host") or "").strip()
-
             if host:
                 ws_settings["headers"] = {"Host": host}
-
             stream["wsSettings"] = ws_settings
 
         elif transport == "grpc":
@@ -552,21 +597,16 @@ def register_client_api(app, database, execute, verify_password,
                     or ""
                 )
             }
-
             mode = str(
                 parsed.get("mode")
                 or parsed.get("grpcMode")
                 or ""
             ).strip().lower()
-
             if mode in ("multi", "multi-mode", "multimode"):
                 grpc_settings["multiMode"] = True
-
             host = str(parsed.get("host") or "").strip()
-
             if host:
                 grpc_settings["authority"] = host
-
             stream["grpcSettings"] = grpc_settings
 
         elif transport == "httpupgrade":
@@ -586,17 +626,14 @@ def register_client_api(app, database, execute, verify_password,
             }
 
             fingerprint = str(parsed.get("fp") or "").strip()
-
             if fingerprint:
                 tls_settings["fingerprint"] = fingerprint
 
             alpn = parsed.get("alpn") or ""
-
             if isinstance(alpn, list):
                 alpn_values = [
                     str(item).strip()
-                    for item in alpn
-                    if str(item).strip()
+                    for item in alpn if str(item).strip()
                 ]
             else:
                 alpn_values = [
@@ -613,7 +650,7 @@ def register_client_api(app, database, execute, verify_password,
         elif security == "reality":
             if protocol != "vless":
                 raise ValueError(
-                    "REALITY is only enabled for VLESS in this panel."
+                    "REALITY is only enabled for VLESS."
                 )
 
             public_key = str(
@@ -625,7 +662,7 @@ def register_client_api(app, database, execute, verify_password,
             if not public_key:
                 raise ValueError("The REALITY public key is missing.")
 
-            reality_settings = {
+            stream["realitySettings"] = {
                 "serverName": (
                     parsed.get("sni")
                     or parsed.get("serverName")
@@ -645,8 +682,6 @@ def register_client_api(app, database, execute, verify_password,
                 )
             }
 
-            stream["realitySettings"] = reality_settings
-
         elif security not in ("none", ""):
             raise ValueError(
                 "Unsupported VPN security setting: " + security
@@ -664,14 +699,11 @@ def register_client_api(app, database, execute, verify_password,
 
             user = {
                 "id": user_id,
-                "encryption": (
-                    parsed.get("encryption") or "none"
-                ),
+                "encryption": parsed.get("encryption") or "none",
                 "level": 0
             }
 
             flow = str(parsed.get("flow") or "").strip()
-
             if flow:
                 user["flow"] = flow
 
@@ -721,7 +753,6 @@ def register_client_api(app, database, execute, verify_password,
 
         elif protocol == "trojan":
             password = str(parsed.get("password") or "")
-
             if not password:
                 raise ValueError("The Trojan password is missing.")
 
@@ -766,17 +797,22 @@ def register_client_api(app, database, execute, verify_password,
                 "streamSettings": stream
             }
 
-        return outbound, protocol, address, port, transport, security
+        return (
+            outbound, protocol, address,
+            port, transport, security
+        )
+
+    # -----------------------------------------------------
+    # SERVER DATA FOR ANDROID CLIENT
+    # -----------------------------------------------------
 
     def server_data(row):
         try:
             saved = json.loads(row["config_json"] or "{}")
-
             if not isinstance(saved, dict):
                 raise ValueError("Saved configuration is invalid.")
 
             options = get_client_options(saved)
-
             link = make_config(saved)
 
             if not isinstance(link, str) or not link.startswith(
@@ -789,26 +825,17 @@ def register_client_api(app, database, execute, verify_password,
             parsed = parse_link(link)
 
             (
-                outbound,
-                protocol,
-                address,
-                port,
-                transport,
-                security
+                outbound, protocol, address,
+                port, transport, security
             ) = build_outbound(link, parsed)
 
-            # Mux belongs inside the outbound object.
-            # XrayConfigBuilder passes server.outbound directly
-            # into the final Xray outbounds array.
             if options["mux"]:
                 outbound["mux"] = {
                     "enabled": True,
                     "concurrency": 8
                 }
 
-            name = str(
-                parsed.get("name") or "PRIME NET"
-            )
+            name = str(parsed.get("name") or "PRIME NET")
 
             return [{
                 "id": int(row["id"]),
@@ -835,17 +862,18 @@ def register_client_api(app, database, execute, verify_password,
             )
             return []
 
+    # -----------------------------------------------------
+    # SESSION AUTHENTICATION
+    # -----------------------------------------------------
+
     def session_token():
         header = request.headers.get("Authorization", "")
-
         if not header.startswith("Bearer "):
             return None
-
         return header[7:].strip()
 
     def authenticated():
         token = session_token()
-
         if not token:
             return None, None
 
@@ -873,11 +901,9 @@ def register_client_api(app, database, execute, verify_password,
                     "DELETE FROM client_sessions WHERE account_id=?",
                     (record["account_id"],)
                 )
-
             return None, None
 
         current_device, _, _, _ = device_headers()
-
         if current_device != record["device_id"]:
             return None, None
 
@@ -893,8 +919,11 @@ def register_client_api(app, database, execute, verify_password,
             )
 
         save_device(row["id"])
-
         return row, token_hash
+
+    # -----------------------------------------------------
+    # SESSION RESPONSE
+    # -----------------------------------------------------
 
     def session_payload(row):
         _, reason = account_status(row)
@@ -918,6 +947,10 @@ def register_client_api(app, database, execute, verify_password,
             }
         }
 
+    # -----------------------------------------------------
+    # API ROUTES
+    # -----------------------------------------------------
+
     @api.get("/api/client/ping")
     def ping():
         return jsonify({
@@ -929,18 +962,11 @@ def register_client_api(app, database, execute, verify_password,
     def login():
         data = request.get_json(silent=True) or {}
 
-        username = str(
-            data.get("username", "")
-        ).strip()
-
-        password = str(
-            data.get("password", "")
-        )
+        username = str(data.get("username", "")).strip()
+        password = str(data.get("password", ""))
 
         if not username or not password:
-            return error(
-                "Enter your username and password."
-            )
+            return error("Enter your username and password.")
 
         with database() as db:
             row = execute(
@@ -950,8 +976,7 @@ def register_client_api(app, database, execute, verify_password,
             ).fetchone()
 
         if not row or not verify_password(
-            password,
-            row["password_hash"]
+            password, row["password_hash"]
         ):
             return error(
                 "Incorrect username or password.",
@@ -959,7 +984,6 @@ def register_client_api(app, database, execute, verify_password,
             )
 
         allowed, reason = account_status(row)
-
         if not allowed:
             return error(reason, 403)
 
@@ -991,10 +1015,7 @@ def register_client_api(app, database, execute, verify_password,
         save_device(row["id"])
 
         token = secrets.token_urlsafe(48)
-
-        token_hash = hashlib.sha256(
-            token.encode()
-        ).hexdigest()
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
 
         with database() as db:
             execute(
@@ -1005,44 +1026,31 @@ def register_client_api(app, database, execute, verify_password,
                 VALUES (?,?,?,?,?)
                 """,
                 (
-                    token_hash,
-                    row["id"],
-                    device_id,
-                    now(),
-                    now()
+                    token_hash, row["id"], device_id,
+                    now(), now()
                 )
             )
 
         result = session_payload(row)
         result["token"] = token
-
         return jsonify(result)
 
     @api.get("/api/client/session")
     def get_session():
         row, _ = authenticated()
-
         if not row:
             return error(
                 "Your session has expired. Please log in again.",
                 401
             )
-
         return jsonify(session_payload(row))
 
     @api.get("/api/client/profile")
     def get_profile():
         row, _ = authenticated()
-
         if not row:
-            return error(
-                "Please log in again.",
-                401
-            )
-
-        return jsonify({
-            "profile": profile_data(row)
-        })
+            return error("Please log in again.", 401)
+        return jsonify({"profile": profile_data(row)})
 
     @api.get("/api/client/update")
     def update():
@@ -1057,28 +1065,20 @@ def register_client_api(app, database, execute, verify_password,
     @api.post("/api/client/logout")
     def client_logout():
         token = session_token()
-
         if token:
-            token_hash = hashlib.sha256(
-                token.encode()
-            ).hexdigest()
-
+            token_hash = hashlib.sha256(token.encode()).hexdigest()
             with database() as db:
                 execute(
                     db,
                     "DELETE FROM client_sessions WHERE token_hash=?",
                     (token_hash,)
                 )
-
         return jsonify({"ok": True})
 
     @api.post("/api/client/devices/release")
     def release_device():
         data = request.get_json(silent=True) or {}
-
-        target_id = str(
-            data.get("id", "")
-        ).strip()
+        target_id = str(data.get("id", "")).strip()
 
         if not target_id:
             return error("Device ID is required.")
@@ -1086,13 +1086,8 @@ def register_client_api(app, database, execute, verify_password,
         row, _ = authenticated()
 
         if not row:
-            username = str(
-                data.get("username", "")
-            ).strip()
-
-            password = str(
-                data.get("password", "")
-            )
+            username = str(data.get("username", "")).strip()
+            password = str(data.get("password", ""))
 
             with database() as db:
                 row = execute(
@@ -1102,8 +1097,7 @@ def register_client_api(app, database, execute, verify_password,
                 ).fetchone()
 
             if not row or not verify_password(
-                password,
-                row["password_hash"]
+                password, row["password_hash"]
             ):
                 return error(
                     "Incorrect username or password.",
@@ -1111,16 +1105,12 @@ def register_client_api(app, database, execute, verify_password,
                 )
 
         allowed, reason = account_status(row)
-
         if not allowed:
             return error(reason, 403)
 
         own_id, _, _, _ = device_headers()
-
         if target_id == own_id:
-            return error(
-                "You cannot release this device."
-            )
+            return error("You cannot release this device.")
 
         with database() as db:
             execute(
@@ -1131,7 +1121,6 @@ def register_client_api(app, database, execute, verify_password,
                 """,
                 (row["id"], target_id)
             )
-
             execute(
                 db,
                 """
@@ -1141,19 +1130,13 @@ def register_client_api(app, database, execute, verify_password,
                 (row["id"], target_id)
             )
 
-        return jsonify({
-            "devices": device_list(row["id"])
-        })
+        return jsonify({"devices": device_list(row["id"])})
 
     @api.post("/api/client/heartbeat")
     def heartbeat():
         row, _ = authenticated()
-
         if not row:
-            return error(
-                "Please log in again.",
-                401
-            )
+            return error("Please log in again.", 401)
 
         allowed, reason = account_status(row)
 
