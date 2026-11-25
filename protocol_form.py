@@ -52,8 +52,7 @@ PROTOCOL_FORM = r"""
 
     <label>Proxy Port (optional)</label>
     <input name="proxy_port" type="number"
-           min="1" max="65535" value="8080"
-           placeholder="8080">
+           min="1" max="65535" value="8080">
 
     <label>Payload (optional)</label>
     <textarea name="payload" rows="4"
@@ -70,20 +69,20 @@ PROTOCOL_FORM = r"""
 <script>
 function inputField(label, name, placeholder="", type="text"){
   return `<label>${label}</label>
-  <input name="${name}" type="${type}" placeholder="${placeholder}">`;
+    <input name="${name}" type="${type}" placeholder="${placeholder}">`;
 }
 
 function selectField(label, name, items){
   return `<label>${label}</label>
-  <select name="${name}">
-    ${items.map(x =>
-      `<option value="${x.value}">${x.label}</option>`
-    ).join("")}
-  </select>`;
+    <select name="${name}">
+      ${items.map(x =>
+        `<option value="${x.value}">${x.label}</option>`
+      ).join("")}
+    </select>`;
 }
 
 function buildFields(){
-  const p = document.getElementById("proto").value;
+  const protocol = document.getElementById("proto").value;
   const transport = document.getElementById("transport");
   const security = document.getElementById("security");
 
@@ -94,16 +93,16 @@ function buildFields(){
   let tf = "";
   let sf = "";
 
-  const ss = p === "SHADOWSOCKS";
+  const isSS = protocol === "SHADOWSOCKS";
 
-  if(p === "VLESS"){
+  if(protocol === "VLESS"){
     pf += inputField("UUID", "secret", "VLESS UUID");
     pf += inputField(
       "Flow (optional)", "flow", "xtls-rprx-vision"
     );
   }
 
-  if(p === "VMESS"){
+  if(protocol === "VMESS"){
     pf += inputField("UUID", "secret", "VMess UUID");
 
     pf += selectField("Alter ID", "alterid", [
@@ -120,13 +119,13 @@ function buildFields(){
     ]);
   }
 
-  if(p === "TROJAN"){
+  if(protocol === "TROJAN"){
     pf += inputField(
       "Trojan Password", "secret", "Password", "password"
     );
   }
 
-  if(ss){
+  if(isSS){
     pf += selectField("Encryption Method", "method", [
       {value:"aes-128-gcm",label:"aes-128-gcm"},
       {value:"aes-256-gcm",label:"aes-256-gcm"},
@@ -159,6 +158,10 @@ function buildFields(){
       {value:"gun",label:"gun"},
       {value:"multi",label:"multi"}
     ]);
+
+    tf += inputField(
+      "gRPC Authority (optional)", "host", "Authority / Host"
+    );
   }
 
   if(s === "tls"){
@@ -201,9 +204,9 @@ function buildFields(){
     'option[value="reality"]'
   );
 
-  realityOption.disabled = p !== "VLESS";
+  realityOption.disabled = protocol !== "VLESS";
 
-  if(p !== "VLESS" && s === "reality"){
+  if(protocol !== "VLESS" && s === "reality"){
     security.value = "none";
     s = "none";
     sf = "";
@@ -214,12 +217,12 @@ function buildFields(){
   document.getElementById("securityfields").innerHTML = sf;
 
   document.getElementById("networkBlock").style.display =
-    ss ? "none" : "block";
+    isSS ? "none" : "block";
 
   document.getElementById("securityBlock").style.display =
-    ss ? "none" : "block";
+    isSS ? "none" : "block";
 
-  if(ss){
+  if(isSS){
     transport.value = "tcp";
     security.value = "none";
   }
