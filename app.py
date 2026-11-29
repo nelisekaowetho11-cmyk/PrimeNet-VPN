@@ -1,4 +1,3 @@
-
 import os
 import json
 import secrets
@@ -12,21 +11,15 @@ from flask import (
 )
 
 from database import (
-    database,
-    execute,
-    password_hash,
-    verify_password,
-    init_db,
-    normalize_device_id,
-    bind_account_device
+    database, execute, password_hash, verify_password,
+    init_db, normalize_device_id
 )
 
 from vpn_config import (
-    decode_config,
-    make_config,
-    format_bytes,
-    bytes_from_form
+    decode_config, make_config, format_bytes, bytes_from_form
 )
+
+from client_api import register_client_api
 
 
 # =========================================================
@@ -41,10 +34,12 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = (
     os.getenv("COOKIE_SECURE", "false").lower() == "true"
 )
-
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
 
 init_db()
+
+# Register the Device ID API only after app has been created.
+register_client_api(app, database, execute, make_config)
 
 
 # =========================================================
@@ -58,352 +53,155 @@ BASE = """
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }} - PRIME NET ADMIN</title>
-
 <style>
 :root {
-    --blue: #168CFF;
-    --cyan: #00C8FF;
-    --purple: #7657FF;
-    --navy: #071224;
-    --panel: #101F36;
-    --panel2: #142944;
-    --text: #EAF3FF;
-    --muted: #8FA5C2;
-    --border: rgba(100,160,230,.19);
-    --danger: #FF526B;
-    --success: #28D99A;
+    --blue:#168CFF; --cyan:#00C8FF; --purple:#7657FF;
+    --navy:#071224; --panel:#101F36; --panel2:#142944;
+    --text:#EAF3FF; --muted:#8FA5C2;
+    --border:rgba(100,160,230,.19);
+    --danger:#FF526B; --success:#28D99A;
 }
-
-* {
-    box-sizing: border-box;
-}
-
+* { box-sizing:border-box; }
 body {
-    margin: 0;
-    min-height: 100vh;
-    background:
-        radial-gradient(ellipse at top left, #102B50 0%, transparent 42%),
-        linear-gradient(145deg, #050B17, var(--navy));
-    color: var(--text);
-    font-family: Arial, Helvetica, sans-serif;
+    margin:0; min-height:100vh;
+    background:radial-gradient(ellipse at top left,#102B50 0%,transparent 42%),
+               linear-gradient(145deg,#050B17,var(--navy));
+    color:var(--text); font-family:Arial,Helvetica,sans-serif;
 }
-
-a {
-    color: var(--cyan);
-    text-decoration: none;
-}
-
-a:hover {
-    color: white;
-}
-
+a { color:var(--cyan); text-decoration:none; }
+a:hover { color:white; }
 header {
-    min-height: 70px;
-    padding: 15px 22px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    background: rgba(7,18,36,.94);
-    border-bottom: 1px solid var(--border);
+    min-height:70px; padding:15px 22px; display:flex;
+    align-items:center; justify-content:space-between;
+    gap:12px; flex-wrap:wrap; background:rgba(7,18,36,.94);
+    border-bottom:1px solid var(--border);
 }
-
-.brand {
-    font-size: 19px;
-    font-weight: 900;
-    letter-spacing: 1.5px;
-}
-
-.brand span {
-    color: var(--cyan);
-}
-
+.brand { font-size:19px; font-weight:900; letter-spacing:1.5px; }
+.brand span { color:var(--cyan); }
 .brand small {
-    display: block;
-    margin-top: 4px;
-    color: var(--muted);
-    font-size: 10px;
-    letter-spacing: 4px;
+    display:block; margin-top:4px; color:var(--muted);
+    font-size:10px; letter-spacing:4px;
 }
-
 nav {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 12px 18px;
-    background: rgba(9,24,44,.94);
-    border-bottom: 1px solid var(--border);
+    display:flex; flex-wrap:wrap; gap:8px; padding:12px 18px;
+    background:rgba(9,24,44,.94); border-bottom:1px solid var(--border);
 }
-
 nav a {
-    padding: 9px 12px;
-    border-radius: 9px;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: bold;
+    padding:9px 12px; border-radius:9px; color:var(--muted);
+    font-size:12px; font-weight:bold;
 }
-
-nav a:hover {
-    background: #17365C;
-    color: white;
-}
-
-main {
-    width: min(1120px, 94%);
-    margin: 28px auto;
-}
-
-h1 {
-    font-size: 25px;
-    margin: 0 0 8px;
-}
-
-h2 {
-    font-size: 19px;
-    margin-top: 0;
-}
-
-h3 {
-    font-size: 15px;
-}
-
-.small {
-    color: var(--muted);
-    font-size: 12px;
-    line-height: 1.6;
-}
-
+nav a:hover { background:#17365C; color:white; }
+main { width:min(1120px,94%); margin:28px auto; }
+h1 { font-size:25px; margin:0 0 8px; }
+h2 { font-size:19px; margin-top:0; }
+h3 { font-size:15px; }
+.small { color:var(--muted); font-size:12px; line-height:1.6; }
 .card {
-    background: linear-gradient(145deg, var(--panel), #0B192D);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 21px;
-    margin-bottom: 18px;
-    box-shadow: 0 12px 35px rgba(0,0,0,.15);
+    background:linear-gradient(145deg,var(--panel),#0B192D);
+    border:1px solid var(--border); border-radius:16px;
+    padding:21px; margin-bottom:18px;
+    box-shadow:0 12px 35px rgba(0,0,0,.15);
 }
-
 .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 14px;
-    margin: 20px 0;
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+    gap:14px; margin:20px 0;
 }
-
 .stat {
-    background: linear-gradient(145deg, #142B49, #0C1B30);
-    border: 1px solid var(--border);
-    padding: 19px;
-    border-radius: 14px;
+    background:linear-gradient(145deg,#142B49,#0C1B30);
+    border:1px solid var(--border); padding:19px; border-radius:14px;
 }
-
 .stat strong {
-    display: block;
-    font-size: 25px;
-    margin-top: 9px;
-    color: var(--cyan);
-    overflow-wrap: anywhere;
+    display:block; font-size:25px; margin-top:9px;
+    color:var(--cyan); overflow-wrap:anywhere;
 }
-
-.stat span {
-    color: var(--muted);
-    font-size: 12px;
-}
-
+.stat span { color:var(--muted); font-size:12px; }
 label {
-    display: block;
-    margin: 15px 0 7px;
-    font-size: 12px;
-    font-weight: bold;
-    color: #BFD8F5;
+    display:block; margin:15px 0 7px; font-size:12px;
+    font-weight:bold; color:#BFD8F5;
 }
-
-input, select, textarea {
-    width: 100%;
-    padding: 12px;
-    border-radius: 9px;
-    border: 1px solid #294668;
-    background: #081629;
-    color: white;
-    outline: none;
-    font: inherit;
-    font-size: 13px;
+input,select,textarea {
+    width:100%; padding:12px; border-radius:9px;
+    border:1px solid #294668; background:#081629;
+    color:white; outline:none; font:inherit; font-size:13px;
 }
-
-input:focus, select:focus, textarea:focus {
-    border-color: var(--blue);
-    box-shadow: 0 0 0 2px rgba(22,140,255,.12);
+input:focus,select:focus,textarea:focus {
+    border-color:var(--blue);
+    box-shadow:0 0 0 2px rgba(22,140,255,.12);
 }
-
-textarea {
-    min-height: 110px;
-    resize: vertical;
+textarea { min-height:110px; resize:vertical; }
+button,.button {
+    display:inline-block; border:0; border-radius:9px;
+    padding:12px 17px; margin-top:15px;
+    background:linear-gradient(100deg,var(--blue),var(--purple));
+    color:white; font-size:13px; font-weight:bold; cursor:pointer;
 }
-
-button, .button {
-    display: inline-block;
-    border: 0;
-    border-radius: 9px;
-    padding: 12px 17px;
-    margin-top: 15px;
-    background: linear-gradient(100deg, var(--blue), var(--purple));
-    color: white;
-    font-size: 13px;
-    font-weight: bold;
-    cursor: pointer;
+button:hover,.button:hover { filter:brightness(1.13); color:white; }
+.button.secondary { background:#203A5A; }
+.button.danger { background:#A82D48; }
+.button.success { background:#087C61; }
+table { width:100%; border-collapse:collapse; font-size:12px; }
+th,td {
+    text-align:left; padding:12px 9px;
+    border-bottom:1px solid var(--border); overflow-wrap:anywhere;
 }
-
-button:hover, .button:hover {
-    filter: brightness(1.13);
-    color: white;
-}
-
-.button.secondary {
-    background: #203A5A;
-}
-
-.button.danger {
-    background: #A82D48;
-}
-
-.button.success {
-    background: #087C61;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-}
-
-th, td {
-    text-align: left;
-    padding: 12px 9px;
-    border-bottom: 1px solid var(--border);
-    overflow-wrap: anywhere;
-}
-
-th {
-    color: var(--cyan);
-}
-
-.table-wrap {
-    overflow-x: auto;
-}
-
+th { color:var(--cyan); }
+.table-wrap { overflow-x:auto; }
 .flash {
-    padding: 12px 15px;
-    border-radius: 9px;
-    margin-bottom: 12px;
-    background: #17365C;
-    border: 1px solid #2B6194;
-    font-size: 13px;
+    padding:12px 15px; border-radius:9px; margin-bottom:12px;
+    background:#17365C; border:1px solid #2B6194; font-size:13px;
 }
-
 .status {
-    display: inline-block;
-    padding: 5px 9px;
-    border-radius: 20px;
-    font-size: 11px;
-    background: #183C35;
-    color: var(--success);
+    display:inline-block; padding:5px 9px; border-radius:20px;
+    font-size:11px; background:#183C35; color:var(--success);
 }
-
-.status.dead {
-    background: #482333;
-    color: #FF91A2;
-}
-
-.status.warning {
-    background: #493B1D;
-    color: #FFD77A;
-}
-
-.login-wrap {
-    width: min(430px, 92%);
-    margin: 9vh auto;
-}
-
-.login-logo {
-    text-align: center;
-    margin-bottom: 25px;
-}
-
+.status.dead { background:#482333; color:#FF91A2; }
+.status.warning { background:#493B1D; color:#FFD77A; }
+.login-wrap { width:min(430px,92%); margin:9vh auto; }
+.login-logo { text-align:center; margin-bottom:25px; }
 .login-logo .p {
-    display: inline-grid;
-    place-items: center;
-    width: 75px;
-    height: 75px;
-    border-radius: 50%;
-    background: linear-gradient(145deg, #123E70, #071629);
-    border: 2px solid var(--blue);
-    color: var(--cyan);
-    font-size: 42px;
-    font-weight: 900;
-    box-shadow: 0 0 28px rgba(22,140,255,.2);
+    display:inline-grid; place-items:center; width:75px; height:75px;
+    border-radius:50%; background:linear-gradient(145deg,#123E70,#071629);
+    border:2px solid var(--blue); color:var(--cyan);
+    font-size:42px; font-weight:900;
+    box-shadow:0 0 28px rgba(22,140,255,.2);
 }
-
-footer {
-    text-align: center;
-    padding: 25px;
-    color: var(--muted);
-    font-size: 11px;
-}
-
+footer { text-align:center; padding:25px; color:var(--muted); font-size:11px; }
 @media(max-width:600px) {
-    header {
-        padding: 14px;
-    }
-    nav {
-        gap: 3px;
-        padding: 8px;
-    }
-    nav a {
-        padding: 8px;
-        font-size: 11px;
-    }
-    main {
-        margin-top: 18px;
-    }
-    .card {
-        padding: 16px;
-    }
+    header { padding:14px; }
+    nav { gap:3px; padding:8px; }
+    nav a { padding:8px; font-size:11px; }
+    main { margin-top:18px; }
+    .card { padding:16px; }
 }
 </style>
 </head>
-
 <body>
 {% if logged_in %}
 <header>
-    <div class="brand">
-        PRIME <span>NET</span> ADMIN
-        <small>VPN CONTROL PANEL</small>
-    </div>
-    <a class="button secondary" href="{{ url_for('logout') }}">Logout</a>
+  <div class="brand">PRIME <span>NET</span> ADMIN
+    <small>VPN CONTROL PANEL</small>
+  </div>
+  <a class="button secondary" href="{{ url_for('logout') }}">Logout</a>
 </header>
-
 <nav>
-    <a href="{{ url_for('dashboard') }}">Dashboard</a>
-    <a href="{{ url_for('create') }}">Create</a>
-    <a href="{{ url_for('active') }}">Active</a>
-    <a href="{{ url_for('dead') }}">Dead</a>
-    <a href="{{ url_for('records') }}">Records</a>
-    <a href="{{ url_for('check_accounts') }}">Check Accounts</a>
-    <a href="{{ url_for('control') }}">Control Center</a>
-    <a href="{{ url_for('settings') }}">Settings</a>
+  <a href="{{ url_for('dashboard') }}">Dashboard</a>
+  <a href="{{ url_for('create') }}">Create</a>
+  <a href="{{ url_for('active') }}">Active</a>
+  <a href="{{ url_for('dead') }}">Dead</a>
+  <a href="{{ url_for('records') }}">Records</a>
+  <a href="{{ url_for('check_accounts') }}">Check Accounts</a>
+  <a href="{{ url_for('control') }}">Control Center</a>
+  <a href="{{ url_for('settings') }}">Settings</a>
 </nav>
 {% endif %}
-
 <main>
 {% with messages = get_flashed_messages() %}
-    {% for message in messages %}
-        <div class="flash">{{ message }}</div>
-    {% endfor %}
+  {% for message in messages %}
+    <div class="flash">{{ message }}</div>
+  {% endfor %}
 {% endwith %}
-
 {{ body|safe }}
 </main>
-
 <footer>PRIME NET ADMIN · VPN MANAGEMENT PANEL</footer>
 </body>
 </html>
@@ -412,11 +210,8 @@ footer {
 
 def page(title, template, **context):
     body = render_template_string(template, **context)
-
     return render_template_string(
-        BASE,
-        title=title,
-        body=body,
+        BASE, title=title, body=body,
         logged_in=bool(session.get("admin_id"))
     )
 
@@ -466,17 +261,14 @@ def login():
         <h1>PRIME NET ADMIN</h1>
         <p class="small">SECURE PANEL ACCESS</p>
       </div>
-
       <div class="card">
         <h2>Administrator Login</h2>
         <form method="post">
           <label>Admin Username</label>
           <input name="username" autocomplete="username" required>
-
           <label>Admin Password</label>
           <input name="password" type="password"
                  autocomplete="current-password" required>
-
           <button type="submit" style="width:100%">Login</button>
         </form>
       </div>
@@ -496,18 +288,14 @@ def logout():
 
 def refresh_expired_accounts():
     today = date.today().isoformat()
-
     with database() as connection:
         execute(
             connection,
             """
             UPDATE accounts
-            SET status = 'Dead',
-                dead_reason = 'Expired'
-            WHERE expires IS NOT NULL
-              AND expires != ''
-              AND expires < ?
-              AND status = 'Active'
+            SET status = 'Dead', dead_reason = 'Expired'
+            WHERE expires IS NOT NULL AND expires != ''
+              AND expires < ? AND status = 'Active'
             """,
             (today,)
         )
@@ -525,12 +313,10 @@ def get_account(account_id):
 def account_status(account):
     if not account:
         return "Unknown"
-
     if account["status"] != "Active":
         return account["status"]
 
     expires = account["expires"]
-
     if expires:
         try:
             if date.fromisoformat(str(expires)[:10]) < date.today():
@@ -540,10 +326,8 @@ def account_status(account):
 
     quota = int(account["quota_bytes"] or 0)
     used = int(account["traffic_used_bytes"] or 0)
-
     if quota > 0 and used >= quota:
         return "Quota reached"
-
     return "Active"
 
 
@@ -563,7 +347,6 @@ def load_config(account):
 
 def account_message(account):
     device = account["device_id"] or "Not activated"
-
     return (
         f"Account #{account['id']} created successfully. "
         f"Device ID: {device}"
@@ -620,21 +403,14 @@ def validate_customer_fields():
 
 def save_account(device_id, expires, protocol, config,
                  creator_name, ip_limit, quota_bytes):
-
     device_id = normalize_device_id(device_id)
 
     if not isinstance(config, dict):
         raise ValueError("Invalid VPN configuration.")
-
     if not make_config(config):
         raise ValueError("Could not generate the VPN configuration link.")
 
     now = datetime.now(timezone.utc).isoformat()
-
-    # Random internal compatibility values are stored only to
-    # support older database schemas. They are never customer
-    # login credentials and are never shown to customers.
-
     internal_id = "internal-" + secrets.token_hex(20)
     internal_password = password_hash(secrets.token_urlsafe(48))
 
@@ -652,40 +428,21 @@ def save_account(device_id, expires, protocol, config,
             connection,
             """
             INSERT INTO accounts (
-                username,
-                password_hash,
-                protocol,
-                expires,
-                status,
-                created,
-                password_text,
-                config_json,
-                creator_name,
-                ip_limit,
-                quota_bytes,
-                traffic_used_bytes,
-                device_id,
-                device_activated_at
+                username, password_hash, protocol, expires, status,
+                created, password_text, config_json, creator_name,
+                ip_limit, quota_bytes, traffic_used_bytes,
+                device_id, device_activated_at
             )
             VALUES (?, ?, ?, ?, 'Active', ?, '', ?, ?, ?, ?, 0, ?, ?)
             """,
             (
-                internal_id,
-                internal_password,
-                protocol,
-                expires,
-                now,
-                json.dumps(config),
-                creator_name,
-                ip_limit,
-                quota_bytes,
-                device_id,
-                now
+                internal_id, internal_password, protocol, expires,
+                now, json.dumps(config), creator_name, ip_limit,
+                quota_bytes, device_id, now
             )
         )
 
-        account_id = cursor.lastrowid
-
+        account_id = getattr(cursor, "lastrowid", None)
         if account_id is None:
             row = execute(
                 connection,
@@ -699,9 +456,7 @@ def save_account(device_id, expires, protocol, config,
 
 def account_created(account_id):
     account = get_account(account_id)
-
     flash(account_message(account))
-
     return redirect(url_for("account_detail", account_id=account_id))
 
 
@@ -715,65 +470,48 @@ def dashboard():
     refresh_expired_accounts()
 
     with database() as connection:
-        total = execute(
-            connection,
-            "SELECT COUNT(*) AS n FROM accounts"
-        ).fetchone()["n"]
-
+        total = execute(connection, "SELECT COUNT(*) AS n FROM accounts").fetchone()["n"]
         active_count = execute(
-            connection,
-            "SELECT COUNT(*) AS n FROM accounts WHERE status = 'Active'"
+            connection, "SELECT COUNT(*) AS n FROM accounts WHERE status = 'Active'"
         ).fetchone()["n"]
-
         dead_count = execute(
-            connection,
-            "SELECT COUNT(*) AS n FROM accounts WHERE status != 'Active'"
+            connection, "SELECT COUNT(*) AS n FROM accounts WHERE status != 'Active'"
         ).fetchone()["n"]
-
         used = execute(
             connection,
             "SELECT COALESCE(SUM(traffic_used_bytes), 0) AS n FROM accounts"
         ).fetchone()["n"]
-
         recent = execute(
-            connection,
-            "SELECT * FROM accounts ORDER BY id DESC LIMIT 8"
+            connection, "SELECT * FROM accounts ORDER BY id DESC LIMIT 8"
         ).fetchall()
 
     return page("Dashboard", """
     <h1>Dashboard</h1>
     <p class="small">Welcome to PRIME NET ADMIN Control Panel.</p>
-
     <div class="grid">
       <div class="stat"><span>Total Accounts</span><strong>{{ total }}</strong></div>
       <div class="stat"><span>Active Accounts</span><strong>{{ active }}</strong></div>
       <div class="stat"><span>Dead Accounts</span><strong>{{ dead }}</strong></div>
       <div class="stat"><span>Total Recorded Usage</span><strong>{{ usage }}</strong></div>
     </div>
-
     <div class="card">
       <h2>Quick Actions</h2>
       <a class="button" href="{{ url_for('create') }}">Create Account</a>
       <a class="button secondary" href="{{ url_for('check_accounts') }}">Check Accounts</a>
       <a class="button secondary" href="{{ url_for('control') }}">Control Center</a>
     </div>
-
     <div class="card">
       <h2>Recent Accounts</h2>
-      <div class="table-wrap">
-      <table>
+      <div class="table-wrap"><table>
         <tr><th>ID</th><th>Device ID</th><th>Protocol</th><th>Status</th><th>Details</th></tr>
         {% for a in recent %}
         <tr>
-          <td>{{ a.id }}</td>
-          <td>{{ a.device_id or "Not activated" }}</td>
-          <td>{{ a.protocol }}</td>
-          <td>{{ a.status }}</td>
+          <td>{{ a.id }}</td><td>{{ a.device_id or "Not activated" }}</td>
+          <td>{{ a.protocol }}</td><td>{{ a.status }}</td>
           <td><a href="{{ url_for('account_detail', account_id=a.id) }}">Open</a></td>
         </tr>
         {% endfor %}
-      </table>
-      </div>
+      </table></div>
     </div>
     """, total=total, active=active_count, dead=dead_count,
     usage=format_bytes(used), recent=recent)
@@ -795,29 +533,24 @@ def create():
     return page("Create Account", """
     <h1>Create VPN Account</h1>
     <p class="small">Register a customer's Device ID and activate a VPN configuration.</p>
-
     <div class="grid">
       <div class="card">
         <h2>Manual Creation</h2>
         <p class="small">Enter VPN server and protocol details manually.</p>
         <a class="button" href="{{ url_for('manual') }}">Set Manually</a>
       </div>
-
       <div class="card">
         <h2>Clipboard Import</h2>
         <p class="small">Import a supported VPN configuration link.</p>
         <a class="button" href="{{ url_for('clipboard') }}">Paste Config</a>
       </div>
-
       <div class="card">
         <h2>Create Plugs</h2>
         <p class="small">Validate and create an account using configuration JSON.</p>
         <a class="button" href="{{ url_for('create_plugs') }}">Create Plugs</a>
       </div>
     </div>
-    """)
-
-# =========================================================
+    """)# =========================================================
 # MANUAL ACCOUNT CREATION
 # =========================================================
 
@@ -826,13 +559,11 @@ def create():
 def manual():
     if request.method == "POST":
         fields, problem = validate_customer_fields()
-
         if problem:
             flash(problem)
             return redirect(url_for("manual"))
 
         protocol = request.form.get("protocol", "").upper()
-
         if protocol not in ("VLESS", "VMESS", "TROJAN", "SHADOWSOCKS"):
             flash("Select a supported protocol.")
             return redirect(url_for("manual"))
@@ -841,13 +572,11 @@ def manual():
             "device_id", "expires", "creator_name",
             "ip_limit", "quota_amount", "quota_unit"
         }
-
         config = {
             key: value.strip()
             for key, value in request.form.items()
             if key not in excluded
         }
-
         config["protocol"] = protocol
         config["mode"] = "manual"
 
@@ -866,23 +595,16 @@ def manual():
         if protocol == "SHADOWSOCKS":
             config["transport"] = "tcp"
             config["security"] = "none"
-
             if not config.get("method"):
                 flash("Choose a Shadowsocks method.")
                 return redirect(url_for("manual"))
-
-        else:
-            if not config.get("transport") or not config.get("security"):
-                flash("Choose a transport and security setting.")
-                return redirect(url_for("manual"))
+        elif not config.get("transport") or not config.get("security"):
+            flash("Choose a transport and security setting.")
+            return redirect(url_for("manual"))
 
         if config.get("security") == "reality":
-            if protocol != "VLESS":
-                flash("REALITY is only supported for VLESS.")
-                return redirect(url_for("manual"))
-
-            if not config.get("public_key"):
-                flash("Enter the REALITY public key.")
+            if protocol != "VLESS" or not config.get("public_key"):
+                flash("REALITY requires VLESS and a public key.")
                 return redirect(url_for("manual"))
 
         if config.get("transport") == "grpc" and not config.get("service_name"):
@@ -908,13 +630,8 @@ def manual():
 
         try:
             account_id = save_account(
-                fields["device_id"],
-                fields["expires"],
-                protocol,
-                config,
-                fields["creator_name"],
-                fields["ip_limit"],
-                fields["quota_bytes"]
+                fields["device_id"], fields["expires"], protocol, config,
+                fields["creator_name"], fields["ip_limit"], fields["quota_bytes"]
             )
         except Exception as exc:
             app.logger.exception("Manual account creation failed")
@@ -927,34 +644,20 @@ def manual():
     <div class="card">
       <h2>Set Manually</h2>
       <form method="post">
-
         <label>Customer Device ID</label>
         <input name="device_id" required minlength="8" maxlength="200">
-
         <label>Expiry Date</label>
-        <input name="expires" type="date"
-               min="{{ today }}" required>
-
+        <input name="expires" type="date" min="{{ today }}" required>
         <label>Device Limit</label>
         <input name="ip_limit" type="number" min="0" value="0" required>
         <p class="small">0 means unlimited devices.</p>
-
         <label>Data Quota Amount</label>
-        <input name="quota_amount" type="number"
-               min="0" step="any" value="0" required>
-
+        <input name="quota_amount" type="number" min="0" step="any" value="0" required>
         <label>Quota Unit</label>
-        <select name="quota_unit">
-          <option>MB</option>
-          <option selected>GB</option>
-          <option>TB</option>
-        </select>
-
+        <select name="quota_unit"><option>MB</option><option selected>GB</option><option>TB</option></select>
         <p class="small">0 means unlimited quota.</p>
-
         <label>Creator Name</label>
         <input name="creator_name" required>
-
         <label>Protocol</label>
         <select name="protocol" required>
           <option value="VLESS">VLESS</option>
@@ -962,77 +665,39 @@ def manual():
           <option value="TROJAN">Trojan</option>
           <option value="SHADOWSOCKS">Shadowsocks</option>
         </select>
-
         <label>Profile Name</label>
         <input name="profile_name" value="PrimeNet Server">
-
         <label>Server / IP</label>
         <input name="server" required>
-
         <label>Port</label>
         <input name="port" type="number" min="1" max="65535" required>
-
         <label>UUID / Password / Secret</label>
         <input name="secret" required>
-
         <label>Transport</label>
         <select name="transport">
-          <option value="tcp">TCP</option>
-          <option value="ws">WebSocket</option>
-          <option value="grpc">gRPC</option>
-          <option value="httpupgrade">HTTPUpgrade</option>
+          <option value="tcp">TCP</option><option value="ws">WebSocket</option>
+          <option value="grpc">gRPC</option><option value="httpupgrade">HTTPUpgrade</option>
           <option value="xhttp">XHTTP</option>
         </select>
-
         <label>Security</label>
         <select name="security">
-          <option value="none">None</option>
-          <option value="tls">TLS</option>
+          <option value="none">None</option><option value="tls">TLS</option>
           <option value="reality">REALITY</option>
         </select>
-
-        <label>TLS SNI</label>
-        <input name="sni">
-
-        <label>Host</label>
-        <input name="host">
-
-        <label>Path</label>
-        <input name="path">
-
-        <label>Flow</label>
-        <input name="flow">
-
-        <label>REALITY Public Key</label>
-        <input name="public_key">
-
-        <label>REALITY Short ID</label>
-        <input name="short_id">
-
-        <label>Fingerprint</label>
-        <input name="fingerprint" value="chrome">
-
-        <label>ALPN</label>
-        <input name="ALPN">
-
-        <label>gRPC Service Name</label>
-        <input name="service_name">
-
-        <label>Shadowsocks Method</label>
-        <input name="method" placeholder="aes-128-gcm">
-
-        <label>Proxy / Payload</label>
-        <input name="proxy">
-
-        <label>Proxy Port</label>
-        <input name="proxy_port" value="8080">
-
+        <label>TLS SNI</label><input name="sni">
+        <label>Host</label><input name="host">
+        <label>Path</label><input name="path">
+        <label>Flow</label><input name="flow">
+        <label>REALITY Public Key</label><input name="public_key">
+        <label>REALITY Short ID</label><input name="short_id">
+        <label>Fingerprint</label><input name="fingerprint" value="chrome">
+        <label>ALPN</label><input name="ALPN">
+        <label>gRPC Service Name</label><input name="service_name">
+        <label>Shadowsocks Method</label><input name="method" placeholder="aes-128-gcm">
+        <label>Proxy / Payload</label><input name="proxy">
+        <label>Proxy Port</label><input name="proxy_port" value="8080">
         <label>Multiplexing</label>
-        <select name="mux">
-          <option value="false">Disabled</option>
-          <option value="true">Enabled</option>
-        </select>
-
+        <select name="mux"><option value="false">Disabled</option><option value="true">Enabled</option></select>
         <button type="submit">Create Account</button>
       </form>
     </div>
@@ -1048,19 +713,16 @@ def manual():
 def clipboard():
     if request.method == "POST":
         fields, problem = validate_customer_fields()
-
         if problem:
             flash(problem)
             return redirect(url_for("clipboard"))
 
         link = request.form.get("config", "").strip()
-
         if len(link) > 50000:
             flash("Configuration link is too large.")
             return redirect(url_for("clipboard"))
 
         parsed = decode_config(link)
-
         if not parsed:
             flash("Unsupported or invalid configuration link.")
             return redirect(url_for("clipboard"))
@@ -1074,13 +736,9 @@ def clipboard():
 
         try:
             account_id = save_account(
-                fields["device_id"],
-                fields["expires"],
-                parsed.get("protocol", "UNKNOWN"),
-                config,
-                fields["creator_name"],
-                fields["ip_limit"],
-                fields["quota_bytes"]
+                fields["device_id"], fields["expires"],
+                parsed.get("protocol", "UNKNOWN"), config,
+                fields["creator_name"], fields["ip_limit"], fields["quota_bytes"]
             )
         except Exception as exc:
             app.logger.exception("Clipboard account creation failed")
@@ -1092,37 +750,22 @@ def clipboard():
     return page("Paste Config", """
     <div class="card">
       <h2>Paste Config</h2>
-
       <form method="post">
         <label>Customer Device ID</label>
         <input name="device_id" required minlength="8" maxlength="200">
-
         <label>VPN Configuration Link</label>
-        <textarea name="config"
-                  placeholder="Paste VLESS, VMess, Trojan or Shadowsocks link"
-                  required></textarea>
-
+        <textarea name="config" placeholder="Paste VLESS, VMess, Trojan or Shadowsocks link" required></textarea>
         <label>Expiry Date</label>
         <input name="expires" type="date" min="{{ today }}" required>
-
         <label>Device Limit</label>
         <input name="ip_limit" type="number" min="0" value="0" required>
         <p class="small">0 means unlimited devices.</p>
-
         <label>Data Quota Amount</label>
-        <input name="quota_amount" type="number"
-               min="0" step="any" value="0" required>
-
+        <input name="quota_amount" type="number" min="0" step="any" value="0" required>
         <label>Quota Unit</label>
-        <select name="quota_unit">
-          <option>MB</option>
-          <option selected>GB</option>
-          <option>TB</option>
-        </select>
-
+        <select name="quota_unit"><option>MB</option><option selected>GB</option><option>TB</option></select>
         <label>Creator Name</label>
         <input name="creator_name" required>
-
         <button type="submit">Import and Activate Account</button>
       </form>
     </div>
@@ -1138,34 +781,28 @@ def clipboard():
 def create_plugs():
     if request.method == "POST":
         fields, problem = validate_customer_fields()
-
         if problem:
             flash(problem)
             return redirect(url_for("create_plugs"))
 
         raw = request.form.get("config_json", "").strip()
-
         if len(raw) > 100000:
             flash("Configuration JSON is too large.")
             return redirect(url_for("create_plugs"))
 
         try:
             config = json.loads(raw)
-
             if not isinstance(config, dict):
                 raise ValueError("The JSON root must be an object.")
 
             protocol = str(config.get("protocol", "")).upper()
-
             if protocol not in ("VLESS", "VMESS", "TROJAN", "SHADOWSOCKS"):
                 raise ValueError("Unsupported protocol in JSON.")
 
             if config.get("mode") == "clipboard":
                 raise ValueError("Use Paste Config for imported share links.")
 
-            required = ("server", "port", "secret")
-
-            if any(not str(config.get(k, "")).strip() for k in required):
+            if any(not str(config.get(k, "")).strip() for k in ("server", "port", "secret")):
                 raise ValueError("JSON must contain server, port and secret.")
 
             config["protocol"] = protocol
@@ -1181,10 +818,8 @@ def create_plugs():
             if protocol == "SHADOWSOCKS":
                 config["transport"] = "tcp"
                 config["security"] = "none"
-
                 if not config.get("method"):
                     raise ValueError("Shadowsocks JSON needs method.")
-
             elif config.get("security") == "reality":
                 if protocol != "VLESS" or not config.get("public_key"):
                     raise ValueError("REALITY requires VLESS and public_key.")
@@ -1198,13 +833,8 @@ def create_plugs():
 
         try:
             account_id = save_account(
-                fields["device_id"],
-                fields["expires"],
-                protocol,
-                config,
-                fields["creator_name"],
-                fields["ip_limit"],
-                fields["quota_bytes"]
+                fields["device_id"], fields["expires"], protocol, config,
+                fields["creator_name"], fields["ip_limit"], fields["quota_bytes"]
             )
         except Exception as exc:
             app.logger.exception("Create Plugs failed")
@@ -1233,42 +863,26 @@ def create_plugs():
     return page("Create Plugs", """
     <div class="card">
       <h2>Create Plugs</h2>
-      <p class="small">
-        Enter a supported PRIME NET configuration JSON object.
-      </p>
-
+      <p class="small">Enter a supported PRIME NET configuration JSON object.</p>
       <form method="post">
         <label>Customer Device ID</label>
         <input name="device_id" required minlength="8" maxlength="200">
-
         <label>Expiry Date</label>
         <input name="expires" type="date" min="{{ today }}" required>
-
         <label>Device Limit</label>
         <input name="ip_limit" type="number" min="0" value="0" required>
-
         <label>Data Quota Amount</label>
-        <input name="quota_amount" type="number"
-               min="0" step="any" value="0" required>
-
+        <input name="quota_amount" type="number" min="0" step="any" value="0" required>
         <label>Quota Unit</label>
-        <select name="quota_unit">
-          <option>MB</option>
-          <option selected>GB</option>
-          <option>TB</option>
-        </select>
-
+        <select name="quota_unit"><option>MB</option><option selected>GB</option><option>TB</option></select>
         <label>Creator Name</label>
         <input name="creator_name" required>
-
         <label>Configuration JSON</label>
         <textarea name="config_json" rows="16" required>{{ example }}</textarea>
-
         <button type="submit">Validate and Create Plug</button>
       </form>
     </div>
-    """, today=date.today().isoformat(),
-    example=json.dumps(example, indent=2))
+    """, today=date.today().isoformat(), example=json.dumps(example, indent=2))
 
 
 # =========================================================
@@ -1279,7 +893,6 @@ def create_plugs():
 @login_required
 def account_detail(account_id):
     account = get_account(account_id)
-
     if not account:
         flash("Account not found.")
         return redirect(url_for("records"))
@@ -1289,10 +902,8 @@ def account_detail(account_id):
 
     return page("Account Details", """
     <h1>Account Details</h1>
-
     <div class="card">
       <h2>Account #{{ a.id }}</h2>
-
       <p><b>Device ID:</b> {{ a.device_id or "Not activated" }}</p>
       <p><b>Protocol:</b> {{ a.protocol }}</p>
       <p><b>Status:</b> {{ status }}</p>
@@ -1302,18 +913,12 @@ def account_detail(account_id):
       <p><b>Quota:</b> {{ quota }}</p>
       <p><b>Usage:</b> {{ used }}</p>
       <p><b>Created:</b> {{ a.created }}</p>
-
       <h3>Configuration Link</h3>
       <textarea id="sharelink" readonly>{{ share_link or "No valid share link available." }}</textarea>
-
-      {% if share_link %}
-      <button onclick="copyLink()">Copy Configuration Link</button>
-      {% endif %}
+      {% if share_link %}<button onclick="copyLink()">Copy Configuration Link</button>{% endif %}
     </div>
-
     <div class="card">
       <h2>Account Actions</h2>
-
       <form method="post" action="{{ url_for('renew') }}">
         <input type="hidden" name="account_id" value="{{ a.id }}">
         <label>New Expiry Date</label>
@@ -1321,19 +926,15 @@ def account_detail(account_id):
         <label>New Quota Amount (0 = unlimited)</label>
         <input type="number" name="quota_amount" min="0" step="any" value="0">
         <label>Quota Unit</label>
-        <select name="quota_unit">
-          <option>MB</option><option selected>GB</option><option>TB</option>
-        </select>
+        <select name="quota_unit"><option>MB</option><option selected>GB</option><option>TB</option></select>
         <button type="submit" class="success">Renew Account</button>
       </form>
-
       <form method="post" action="{{ url_for('kill') }}"
             onsubmit="return confirm('Disable this account?')">
         <input type="hidden" name="account_id" value="{{ a.id }}">
         <button class="danger" type="submit">Kill Account</button>
       </form>
     </div>
-
     <script>
     function copyLink() {
       const field = document.getElementById("sharelink");
@@ -1354,7 +955,6 @@ def account_detail(account_id):
 
 def account_list(title, where_clause, params=()):
     refresh_expired_accounts()
-
     with database() as connection:
         accounts = execute(
             connection,
@@ -1364,29 +964,18 @@ def account_list(title, where_clause, params=()):
 
     return page(title, """
     <h1>{{ heading }}</h1>
-
-    <div class="card">
-      <div class="table-wrap">
-      <table>
-        <tr>
-          <th>ID</th><th>Device ID</th><th>Protocol</th>
-          <th>Expiry</th><th>Status</th><th>Details</th>
-        </tr>
-        {% for a in accounts %}
-        <tr>
-          <td>{{ a.id }}</td>
-          <td>{{ a.device_id or "Not activated" }}</td>
-          <td>{{ a.protocol }}</td>
-          <td>{{ a.expires }}</td>
-          <td>{{ a.status }}</td>
-          <td><a href="{{ url_for('account_detail', account_id=a.id) }}">Open</a></td>
-        </tr>
-        {% else %}
-        <tr><td colspan="6">No accounts found.</td></tr>
-        {% endfor %}
-      </table>
-      </div>
-    </div>
+    <div class="card"><div class="table-wrap"><table>
+      <tr><th>ID</th><th>Device ID</th><th>Protocol</th><th>Expiry</th><th>Status</th><th>Details</th></tr>
+      {% for a in accounts %}
+      <tr>
+        <td>{{ a.id }}</td><td>{{ a.device_id or "Not activated" }}</td>
+        <td>{{ a.protocol }}</td><td>{{ a.expires }}</td><td>{{ a.status }}</td>
+        <td><a href="{{ url_for('account_detail', account_id=a.id) }}">Open</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6">No accounts found.</td></tr>
+      {% endfor %}
+    </table></div></div>
     """, heading=title, accounts=accounts)
 
 
@@ -1418,12 +1007,11 @@ def records():
 @login_required
 def check_accounts():
     result = None
-
     if request.method == "POST":
-        device_id = request.form.get("device_id", "").strip()
-
         try:
-            device_id = normalize_device_id(device_id)
+            device_id = normalize_device_id(
+                request.form.get("device_id", "")
+            )
         except ValueError as exc:
             flash(str(exc))
             return redirect(url_for("check_accounts"))
@@ -1437,7 +1025,6 @@ def check_accounts():
 
     return page("Check Accounts", """
     <h1>Check Accounts</h1>
-
     <div class="card">
       <form method="post">
         <label>Customer Device ID</label>
@@ -1445,7 +1032,6 @@ def check_accounts():
         <button type="submit">Check Device ID</button>
       </form>
     </div>
-
     {% if result %}
     <div class="card">
       <h2>Account Found</h2>
@@ -1459,10 +1045,7 @@ def check_accounts():
     {% elif result is not none %}
     <div class="card">No account found for this Device ID.</div>
     {% endif %}
-    """, result=result,
-    status=account_status(result) if result else "")
-
-# =========================================================
+    """, result=result, status=account_status(result) if result else "")# =========================================================
 # RENEW ACCOUNT
 # =========================================================
 
@@ -1479,10 +1062,8 @@ def renew():
 
     try:
         expiry_date = date.fromisoformat(expires)
-
         if expiry_date < date.today():
             raise ValueError()
-
     except ValueError:
         flash("Enter a valid future expiry date.")
         return redirect(url_for("account_detail", account_id=account_id))
@@ -1511,12 +1092,9 @@ def renew():
             connection,
             """
             UPDATE accounts
-            SET expires = ?,
-                quota_bytes = ?,
-                traffic_used_bytes = 0,
-                status = 'Active',
-                dead_reason = NULL,
-                ended = NULL
+            SET expires = ?, quota_bytes = ?,
+                traffic_used_bytes = 0, status = 'Active',
+                dead_reason = NULL, ended = NULL
             WHERE id = ?
             """,
             (expires, quota, account_id)
@@ -1585,21 +1163,12 @@ def kill():
 # =========================================================
 
 def capture_usage_observations():
-    """
-    Records the current usage counters as snapshots.
-    This does not independently measure network traffic.
-    A connected traffic feed must update accounts.traffic_used_bytes.
-    """
-
     now = datetime.now(timezone.utc).isoformat()
 
     with database() as connection:
         accounts = execute(
             connection,
-            """
-            SELECT id, traffic_used_bytes
-            FROM accounts
-            """
+            "SELECT id, traffic_used_bytes FROM accounts"
         ).fetchall()
 
         for account in accounts:
@@ -1668,7 +1237,6 @@ def traffic_period_totals():
 def control():
     refresh_expired_accounts()
     capture_usage_observations()
-
     totals = traffic_period_totals()
 
     with database() as connection:
@@ -1690,8 +1258,7 @@ def control():
         quota_accounts = execute(
             connection,
             """
-            SELECT COUNT(*) AS n
-            FROM accounts
+            SELECT COUNT(*) AS n FROM accounts
             WHERE quota_bytes > 0
               AND traffic_used_bytes >= quota_bytes
             """
@@ -1700,44 +1267,15 @@ def control():
     return page("Control Center", """
     <h1>Control Center</h1>
     <p class="small">PRIME NET account and traffic overview.</p>
-
     <div class="grid">
-      <div class="stat">
-        <span>Total Accounts</span>
-        <strong>{{ total_accounts }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>Active Accounts</span>
-        <strong>{{ active_accounts }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>Dead Accounts</span>
-        <strong>{{ dead_accounts }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>Quota Reached</span>
-        <strong>{{ quota_accounts }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>Total Recorded Usage</span>
-        <strong>{{ total_usage }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>Today's Recorded Usage</span>
-        <strong>{{ today_usage }}</strong>
-      </div>
-
-      <div class="stat">
-        <span>This Month's Recorded Usage</span>
-        <strong>{{ month_usage }}</strong>
-      </div>
+      <div class="stat"><span>Total Accounts</span><strong>{{ total_accounts }}</strong></div>
+      <div class="stat"><span>Active Accounts</span><strong>{{ active_accounts }}</strong></div>
+      <div class="stat"><span>Dead Accounts</span><strong>{{ dead_accounts }}</strong></div>
+      <div class="stat"><span>Quota Reached</span><strong>{{ quota_accounts }}</strong></div>
+      <div class="stat"><span>Total Recorded Usage</span><strong>{{ total_usage }}</strong></div>
+      <div class="stat"><span>Today's Recorded Usage</span><strong>{{ today_usage }}</strong></div>
+      <div class="stat"><span>This Month's Recorded Usage</span><strong>{{ month_usage }}</strong></div>
     </div>
-
     <div class="card">
       <h2>Traffic Monitoring</h2>
       <p class="small">
@@ -1764,7 +1302,6 @@ def control():
 def prime_speed():
     return page("Prime Speed", """
     <h1>PRIME SPEED</h1>
-
     <div class="card">
       <h2>Connection Speed</h2>
       <p class="small">
@@ -1800,8 +1337,7 @@ def settings():
             ).fetchone()
 
             if not admin or not verify_password(
-                current_password,
-                admin["password_hash"]
+                current_password, admin["password_hash"]
             ):
                 flash("Current administrator password is incorrect.")
                 return redirect(url_for("settings"))
@@ -1809,8 +1345,7 @@ def settings():
             configured_pin = os.getenv("ADMIN_PIN", "")
 
             if configured_pin and not hmac.compare_digest(
-                pin,
-                configured_pin
+                pin, configured_pin
             ):
                 flash("Administrator PIN is incorrect.")
                 return redirect(url_for("settings"))
@@ -1837,11 +1372,7 @@ def settings():
                 else:
                     execute(
                         connection,
-                        """
-                        UPDATE admins
-                        SET username = ?
-                        WHERE id = ?
-                        """,
+                        "UPDATE admins SET username = ? WHERE id = ?",
                         (new_username, session["admin_id"])
                     )
 
@@ -1856,27 +1387,19 @@ def settings():
 
     return page("Settings", """
     <h1>Admin Settings</h1>
-
     <div class="card">
       <h2>Change Login Method</h2>
-
       <form method="post">
         <label>Current Admin Password</label>
         <input name="current_password" type="password" required>
-
         <label>New Admin Username</label>
-        <input name="new_username"
-               value="{{ username }}" required>
-
+        <input name="new_username" value="{{ username }}" required>
         <label>New Admin Password</label>
-        <input name="new_password" type="password"
-               minlength="8"
+        <input name="new_password" type="password" minlength="8"
                placeholder="Leave empty to keep current password">
-
         <label>Admin PIN</label>
         <input name="admin_pin" type="password"
                placeholder="Only required if ADMIN_PIN is configured">
-
         <button type="submit">Save Login Settings</button>
       </form>
     </div>
@@ -1884,7 +1407,7 @@ def settings():
 
 
 # =========================================================
-# DEVICE ACTIVATION API PLACEHOLDER
+# HEALTH API
 # =========================================================
 
 @app.route("/api/health", methods=["GET"])
@@ -1947,4 +1470,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=int(os.getenv("PORT", "5000")),
         debug=False
-    )
+)
