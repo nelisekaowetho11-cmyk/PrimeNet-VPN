@@ -1,36 +1,29 @@
-
 import json
 import secrets
-import hmac
 from datetime import datetime, date, timezone
+from functools import wraps
 
 from flask import request, jsonify
 
 
-# =========================================================
-# PRIME NET CLIENT API
-# Device ID authentication
-# =========================================================
+def register_client_api(app, database, execute, make_config=None):
 
-def register_client_api(app, database, execute, make_config):
+    # ---------------- HELPERS ----------------
 
-    # -----------------------------------------------------
-    # HELPERS
-    # -----------------------------------------------------
-
-    def now():
+    def now_string():
         return datetime.now(timezone.utc).isoformat()
 
-    def response(success, message, status=200, **extra):
-        result = {
-            "success": success,
+    def error(message, status=400):
+        return jsonify({
+            "success": False,
             "message": message
-        }
-        result.update(extra)
-        return jsonify(result), status
+        }), status
 
-    def get_device_id(data=None):
-        data = data or {}
+    def body():
+        return request.get_json(silent=True) or {}
+
+    def get_device_id():
+        data = body()
 
         value = (
             request.headers.get("X-Device-Id")
@@ -38,273 +31,203 @@ def register_client_api(app, database, execute, make_config):
             or ""
         )
 
-        value = str(value).strip()
+        value = str(value).strip().upper()
 
-        if not value or len(value) < 8 or len(value) > 200:
+        if not 8 <= len(value) <= 200:
+            return None
+
+        allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:"
+
+        if any(char not in allowed for char in value):
             return None
 
         return value
 
-    def get_session_token():
+    def get_token():
         authorization = request.headers.get("Authorization", "")
 
         if authorization.lower().startswith("bearer "):
             return authorization[7:].strip()
 
-        return request.headers.get("X-Session-Token", "").strip()
+        return (
+            request.headers.get("X-Session-Token")
+            or body().get("session_token")
+            or ""
+        ).strip()
 
-    def get_account_status(account):
-        if not account:
-            return "Not found"
+    def parse_expiry(value):
+        if not value:
+            return None
 
-        if account["status"] != "Active":
-            return str(account["status"])
-
-        expires = account["expires"]
-
-        if expires:
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, date):
+            parsed = datetime.combine(
+                value,
+                datetime.max.time()
+            )
+        else:
             try:
-                expiry = date.fromisoformat(str(expires)[:10])
+                parsed = datetime.fromisoformat(
+                    str(value).replace("Z", "+00:00")
+                )
+            except Exception:
+                try:
+                    parsed = datetime.combine(
+                        date.fromisoformat(str(value)),
+                        datetime.max.time()
+                    )
+                except Exception:
+                    return None
 
-                if expiry < date.today():
-                    return "Expired"
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
 
-            except ValueError:
-                return "Invalid expiry"
+        return parsed
 
-        quota = int(account["quota_bytes"] or 0)
-        used = int(account["traffic_used_bytes"] or 0)
+    def get_status(account):
+        if not account:
+            return "Dead"
+
+        if account.get("ended"):
+            return "Dead"
+
+        status = str(
+            account.get("status") or "Active"
+        ).strip().lower()
+
+        if status not in ("active", "enabled"):
+            return "Dead"
+
+        expiry = parse_expiry(account.get("expires"))
+
+        if expiry and expiry < datetime.now(timezone.utc):
+            return "Expired"
+
+        quota = int(account.get("quota_bytes") or 0)
+        used = int(account.get("traffic_used_bytes") or 0)
 
         if quota > 0 and used >= quota:
             return "Quota reached"
 
         return "Active"
 
-    def get_config(account):
-        try:
-            stored = json.loads(account["config_json"] or "{}")
-        except (ValueError, TypeError):
-            return None, None
-
-        if not isinstance(stored, dict):
-            return None, None
-
-        # Clipboard imports store the original parsed
-        # configuration inside the "parsed" field.
-
-        if isinstance(stored.get("parsed"), dict):
-            config = stored["parsed"]
-        else:
-            config = stored
-
-        config = dict(config)
-
-        link = (
-            stored.get("link")
-            if stored.get("mode") == "clipboard"
-            else None
-        )
-
-        if not link:
-            link = make_config(config)
-
-        if not link:
-            return None, None
-
-        return config, link
-
-    def account_payload(account):
-        quota = int(account["quota_bytes"] or 0)
-        used = int(account["traffic_used_bytes"] or 0)
-
-        config, link = get_config(account)
-
-        if not config or not link:
-            return None
+    def public_account(account):
+        quota = int(account.get("quota_bytes") or 0)
+        used = int(account.get("traffic_used_bytes") or 0)
 
         return {
-            "id": account["id"],
-            "device_id": account["device_id"],
-            "protocol": account["protocol"],
-            "status": get_account_status(account),
-            "expires": account["expires"],
-            "device_limit": int(account["ip_limit"] or 0),
+            "id": account.get("id"),
+            "protocol": account.get("protocol"),
+            "status": get_status(account),
+            "expires": account.get("expires"),
             "quota_bytes": quota,
             "traffic_used_bytes": used,
             "remaining_bytes": (
-                max(0, quota - used) if quota > 0 else None
+                max(0, quota - used) if quota else None
             ),
-            "config": config,
-            "share_link": link
+            "device_name": account.get("device_name") or ""
         }
 
-    # -----------------------------------------------------
-    # DEVICE ID ACCOUNT LOOKUP
-    # -----------------------------------------------------
+    def get_config(account):
+        raw = account.get("config_json")
 
-    def find_account(connection, device_id):
-        return execute(
-            connection,
-            """
-            SELECT *
-            FROM accounts
-            WHERE device_id = ?
-            LIMIT 1
-            """,
-            (device_id,)
-        ).fetchone()
+        if not raw:
+            return None
 
-    # -----------------------------------------------------
-    # SESSION AUTHENTICATION
-    # -----------------------------------------------------
+        if isinstance(raw, dict):
+            stored = raw
+        else:
+            try:
+                stored = json.loads(raw)
+            except Exception:
+                return {"link": str(raw)}
 
-    def authenticate_client(connection):
-        device_id = get_device_id()
-        token = get_session_token()
+        if isinstance(stored, dict):
+            if isinstance(stored.get("parsed"), dict):
+                return stored["parsed"]
 
-        if not device_id:
-            return None, None, (
-                response(False, "A valid Device ID is required.", 400)
+        return stored
+
+    def find_account(device_id):
+        with database() as conn:
+            result = execute(
+                conn,
+                """
+                SELECT *
+                FROM accounts
+                WHERE UPPER(device_id) = ?
+                LIMIT 1
+                """,
+                (device_id,)
             )
 
-        if not token:
-            return None, None, (
-                response(False, "Session token is required.", 401)
-            )
+            row = result.fetchone()
 
-        session_row = execute(
-            connection,
-            """
-            SELECT *
-            FROM client_sessions
-            WHERE session_token = ?
-              AND device_id = ?
-            LIMIT 1
-            """,
-            (token, device_id)
-        ).fetchone()
+            return dict(row) if row else None
 
-        if not session_row:
-            return None, None, (
-                response(False, "Invalid or expired session.", 401)
-            )
+    def create_session(account, device_id, device_name):
+        token = secrets.token_urlsafe(48)
+        current = now_string()
 
-        account = find_account(connection, device_id)
+        with database() as conn:
 
-        if not account or account["id"] != session_row["account_id"]:
-            return None, None, (
-                response(False, "Device ID is not authorized.", 403)
-            )
-
-        status = get_account_status(account)
-
-        if status != "Active":
-            return None, None, (
-                response(
-                    False,
-                    "Account is not active: " + status,
-                    403,
-                    status=status
+            execute(
+                conn,
+                """
+                INSERT INTO client_sessions (
+                    account_id,
+                    session_token,
+                    device_id,
+                    created_at,
+                    last_seen
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    account["id"],
+                    token,
+                    device_id,
+                    current,
+                    current
                 )
             )
 
-        execute(
-            connection,
-            """
-            UPDATE client_sessions
-            SET last_seen = ?
-            WHERE id = ?
-            """,
-            (now(), session_row["id"])
-        )
+            existing = execute(
+                conn,
+                """
+                SELECT id
+                FROM client_devices
+                WHERE account_id = ?
+                  AND UPPER(device_id) = ?
+                LIMIT 1
+                """,
+                (account["id"], device_id)
+            ).fetchone()
 
-        return account, session_row, None
-
-    # =====================================================
-    # ACTIVATE / LOGIN
-    # =====================================================
-
-    @app.route(
-        "/api/client/activate",
-        methods=["POST"]
-    )
-    @app.route(
-        "/api/client/login",
-        methods=["POST"]
-    )
-    @app.route(
-        "/api/device/activate",
-        methods=["POST"]
-    )
-    def client_activate():
-
-        data = request.get_json(silent=True) or {}
-
-        device_id = get_device_id(data)
-
-        if not device_id:
-            return response(
-                False,
-                "A valid Device ID is required.",
-                400
-            )
-
-        device_name = str(
-            data.get("device_name", "Android Device")
-        ).strip()[:120]
-
-        try:
-            with database() as connection:
-
-                account = find_account(connection, device_id)
-
-                if not account:
-                    return response(
-                        False,
-                        "Device ID is not registered. Contact the administrator.",
-                        404
-                    )
-
-                status = get_account_status(account)
-
-                if status != "Active":
-                    return response(
-                        False,
-                        "Account cannot connect: " + status,
-                        403,
-                        status=status
-                    )
-
-                payload = account_payload(account)
-
-                if not payload:
-                    return response(
-                        False,
-                        "The account configuration is invalid.",
-                        500
-                    )
-
-                token = secrets.token_urlsafe(48)
-                timestamp = now()
-
-                # Remove old sessions for this account and device.
+            if existing:
                 execute(
-                    connection,
+                    conn,
                     """
-                    DELETE FROM client_sessions
-                    WHERE account_id = ?
-                      AND device_id = ?
+                    UPDATE client_devices
+                    SET device_name = ?,
+                        last_seen = ?
+                    WHERE id = ?
                     """,
-                    (account["id"], device_id)
+                    (
+                        device_name,
+                        current,
+                        existing["id"]
+                    )
                 )
-
+            else:
                 execute(
-                    connection,
+                    conn,
                     """
-                    INSERT INTO client_sessions (
+                    INSERT INTO client_devices (
                         account_id,
-                        session_token,
                         device_id,
+                        device_name,
                         created_at,
                         last_seen
                     )
@@ -312,306 +235,256 @@ def register_client_api(app, database, execute, make_config):
                     """,
                     (
                         account["id"],
-                        token,
                         device_id,
-                        timestamp,
-                        timestamp
+                        device_name,
+                        current,
+                        current
                     )
                 )
 
-                # Update the registered device record.
+            execute(
+                conn,
+                """
+                UPDATE accounts
+                SET device_name = ?
+                WHERE id = ?
+                """,
+                (device_name, account["id"])
+            )
 
-                existing_device = execute(
-                    connection,
+        return token
+
+    def authenticated(function):
+
+        @wraps(function)
+        def wrapper(*args, **kwargs):
+
+            device_id = get_device_id()
+            token = get_token()
+
+            if not device_id:
+                return error("A valid Device ID is required.", 400)
+
+            if not token:
+                return error(
+                    "Session token is missing. Activate your device.",
+                    401
+                )
+
+            with database() as conn:
+                result = execute(
+                    conn,
                     """
-                    SELECT id
-                    FROM client_devices
-                    WHERE account_id = ?
-                      AND device_id = ?
-                    LIMIT 1
-                    """,
-                    (account["id"], device_id)
-                ).fetchone()
-
-                if existing_device:
-                    execute(
-                        connection,
-                        """
-                        UPDATE client_devices
-                        SET device_name = ?,
-                            last_seen = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            device_name,
-                            timestamp,
-                            existing_device["id"]
-                        )
-                    )
-                else:
-                    execute(
-                        connection,
-                        """
-                        INSERT INTO client_devices (
-                            account_id,
-                            device_id,
-                            device_name,
-                            created_at,
-                            last_seen
-                        )
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            account["id"],
-                            device_id,
-                            device_name,
-                            timestamp,
-                            timestamp
-                        )
-                    )
-
-                # Update the account's device information.
-
-                execute(
-                    connection,
-                    """
-                    UPDATE accounts
-                    SET device_name = ?
-                    WHERE id = ?
-                    """,
-                    (device_name, account["id"])
-                )
-
-                return response(
-                    True,
-                    "Device activated successfully.",
-                    200,
-                    session_token=token,
-                    account=payload
-                )
-
-        except Exception:
-            app.logger.exception("Client activation failed")
-
-            return response(
-                False,
-                "Unable to activate device. Try again later.",
-                500
-            )
-
-    # =====================================================
-    # REFRESH ACCOUNT
-    # =====================================================
-
-    @app.route(
-        "/api/client/refresh",
-        methods=["GET", "POST"]
-    )
-    def client_refresh():
-
-        try:
-            with database() as connection:
-
-                account, session_row, error = authenticate_client(
-                    connection
-                )
-
-                if error:
-                    return error
-
-                payload = account_payload(account)
-
-                if not payload:
-                    return response(
-                        False,
-                        "Could not load VPN configuration.",
-                        500
-                    )
-
-                return response(
-                    True,
-                    "Account refreshed successfully.",
-                    200,
-                    account=payload
-                )
-
-        except Exception:
-            app.logger.exception("Client refresh failed")
-
-            return response(
-                False,
-                "Unable to refresh account.",
-                500
-            )
-
-    # =====================================================
-    # GET VPN CONFIGURATION
-    # =====================================================
-
-    @app.route(
-        "/api/client/config",
-        methods=["GET"]
-    )
-    def client_config():
-
-        try:
-            with database() as connection:
-
-                account, session_row, error = authenticate_client(
-                    connection
-                )
-
-                if error:
-                    return error
-
-                payload = account_payload(account)
-
-                if not payload:
-                    return response(
-                        False,
-                        "VPN configuration is unavailable.",
-                        500
-                    )
-
-                return response(
-                    True,
-                    "Configuration loaded.",
-                    200,
-                    config=payload["config"],
-                    share_link=payload["share_link"],
-                    protocol=payload["protocol"],
-                    expires=payload["expires"]
-                )
-
-        except Exception:
-            app.logger.exception("Client configuration request failed")
-
-            return response(
-                False,
-                "Unable to retrieve configuration.",
-                500
-            )
-
-    # =====================================================
-    # CHECK ACCOUNT STATUS
-    # =====================================================
-
-    @app.route(
-        "/api/client/status",
-        methods=["GET"]
-    )
-    def client_status():
-
-        try:
-            with database() as connection:
-
-                account, session_row, error = authenticate_client(
-                    connection
-                )
-
-                if error:
-                    return error
-
-                payload = account_payload(account)
-
-                return response(
-                    True,
-                    "Account is active.",
-                    200,
-                    account=payload
-                )
-
-        except Exception:
-            app.logger.exception("Client status check failed")
-
-            return response(
-                False,
-                "Unable to check account status.",
-                500
-            )
-
-    # =====================================================
-    # RELEASE SESSION / DISCONNECT
-    # =====================================================
-
-    @app.route(
-        "/api/client/release",
-        methods=["POST"]
-    )
-    @app.route(
-        "/api/client/logout",
-        methods=["POST"]
-    )
-    def client_release():
-
-        device_id = get_device_id()
-        token = get_session_token()
-
-        if not device_id or not token:
-            return response(
-                False,
-                "Device ID and session token are required.",
-                400
-            )
-
-        try:
-            with database() as connection:
-
-                session_row = execute(
-                    connection,
-                    """
-                    SELECT id
-                    FROM client_sessions
-                    WHERE session_token = ?
-                      AND device_id = ?
+                    SELECT
+                        s.id AS session_id,
+                        s.account_id,
+                        s.device_id AS session_device_id,
+                        a.*
+                    FROM client_sessions s
+                    JOIN accounts a
+                        ON a.id = s.account_id
+                    WHERE s.session_token = ?
+                      AND UPPER(s.device_id) = ?
                     LIMIT 1
                     """,
                     (token, device_id)
-                ).fetchone()
+                )
 
-                if not session_row:
-                    return response(
-                        False,
-                        "Session not found.",
-                        404
+                row = result.fetchone()
+
+                if not row:
+                    return error(
+                        "Invalid session or Device ID mismatch.",
+                        401
+                    )
+
+                account = dict(row)
+
+                status = get_status(account)
+
+                if status != "Active":
+                    return error(
+                        "Account is " + status +
+                        ". Contact your administrator.",
+                        403
                     )
 
                 execute(
-                    connection,
+                    conn,
                     """
-                    DELETE FROM client_sessions
+                    UPDATE client_sessions
+                    SET last_seen = ?
                     WHERE id = ?
                     """,
-                    (session_row["id"],)
+                    (now_string(), account["session_id"])
                 )
 
-                return response(
-                    True,
-                    "Session released successfully."
-                )
+            return function(account, device_id, *args, **kwargs)
 
-        except Exception:
-            app.logger.exception("Client release failed")
+        return wrapper
 
-            return response(
-                False,
-                "Unable to release session.",
-                500
+    # ---------------- ACTIVATION ----------------
+
+    @app.route("/api/client/activate", methods=["POST"])
+    @app.route("/api/client/login", methods=["POST"])
+    @app.route("/api/device/activate", methods=["POST"])
+    def client_activate():
+
+        device_id = get_device_id()
+
+        if not device_id:
+            return error("Please provide a valid Device ID.", 400)
+
+        data = body()
+
+        device_name = str(
+            data.get("device_name") or ""
+        ).strip()[:150]
+
+        account = find_account(device_id)
+
+        if not account:
+            return error(
+                "Device ID is not registered. Contact your administrator.",
+                404
             )
 
-    # =====================================================
-    # DEVICE API HEALTH
-    # =====================================================
+        status = get_status(account)
 
-    @app.route(
-        "/api/client/health",
-        methods=["GET"]
-    )
-    def client_api_health():
-        return response(
-            True,
-            "PRIME NET client API is online.",
-            200,
-            service="PRIME NET",
-            authentication="Device ID"
+        if status != "Active":
+            return error(
+                "Account is " + status + ". Contact your administrator.",
+                403
+            )
+
+        config = get_config(account)
+
+        if not config:
+            return error(
+                "No VPN configuration is available.",
+                404
+            )
+
+        token = create_session(
+            account,
+            device_id,
+            device_name
         )
+
+        return jsonify({
+            "success": True,
+            "message": "Device activated successfully.",
+            "device_id": device_id,
+            "session_token": token,
+            "account": public_account(account),
+            "config": config
+        }), 200
+
+    # ---------------- REFRESH ----------------
+
+    @app.route("/api/client/refresh", methods=["GET", "POST"])
+    @authenticated
+    def client_refresh(account, device_id):
+
+        config = get_config(account)
+
+        if not config:
+            return error("No VPN configuration is available.", 404)
+
+        return jsonify({
+            "success": True,
+            "message": "Account refreshed successfully.",
+            "device_id": device_id,
+            "account": public_account(account),
+            "config": config
+        }), 200
+
+    # ---------------- CONFIGURATION ----------------
+
+    @app.route("/api/client/config", methods=["GET"])
+    @authenticated
+    def client_config(account, device_id):
+
+        config = get_config(account)
+
+        if not config:
+            return error("No VPN configuration is available.", 404)
+
+        return jsonify({
+            "success": True,
+            "device_id": device_id,
+            "protocol": account.get("protocol"),
+            "config": config
+        }), 200
+
+    # ---------------- STATUS ----------------
+
+    @app.route("/api/client/status", methods=["GET", "POST"])
+    @authenticated
+    def client_status(account, device_id):
+
+        return jsonify({
+            "success": True,
+            "device_id": device_id,
+            "account": public_account(account)
+        }), 200
+
+    # ---------------- LOGOUT ----------------
+
+    @app.route("/api/client/release", methods=["POST"])
+    @app.route("/api/client/logout", methods=["POST"])
+    def client_release():
+
+        device_id = get_device_id()
+        token = get_token()
+
+        if not device_id:
+            return error("A valid Device ID is required.", 400)
+
+        if not token:
+            return error("Session token is missing.", 400)
+
+        with database() as conn:
+
+            result = execute(
+                conn,
+                """
+                SELECT id
+                FROM client_sessions
+                WHERE session_token = ?
+                  AND UPPER(device_id) = ?
+                LIMIT 1
+                """,
+                (token, device_id)
+            )
+
+            session = result.fetchone()
+
+            if not session:
+                return error("Session not found.", 404)
+
+            execute(
+                conn,
+                """
+                DELETE FROM client_sessions
+                WHERE id = ?
+                """,
+                (session["id"],)
+            )
+
+        return jsonify({
+            "success": True,
+            "message": "Device session released."
+        }), 200
+
+    # ---------------- HEALTH ----------------
+
+    @app.route("/api/client/health", methods=["GET"])
+    def client_health():
+
+        return jsonify({
+            "success": True,
+            "service": "PRIME NET VPN Client API",
+            "status": "online",
+            "time": now_string()
+        }), 200
