@@ -1,124 +1,65 @@
-
 import os
+import re
+import hmac
 import sqlite3
 import hashlib
-import hmac
-from contextlib import contextmanager
-from datetime import datetime, timezone
+import secrets
 
+from contextlib import contextmanager
+
+
+# =========================================================
+# DATABASE CONFIGURATION
+# =========================================================
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DATABASE_PATH = os.getenv("DATABASE_PATH", "primenet.db")
 
-PBKDF2_ITERATIONS = 200000
+USE_POSTGRES = DATABASE_URL.startswith(
+    ("postgres://", "postgresql://")
+)
 
-
-# =========================================================
-# DATABASE TYPE
-# =========================================================
-
-def is_postgres():
-    return DATABASE_URL.startswith(("postgres://", "postgresql://"))
-
-
-def id_column():
-    if is_postgres():
-        return "BIGSERIAL PRIMARY KEY"
-    return "INTEGER PRIMARY KEY"
-
-
-# =========================================================
-# PASSWORD SECURITY
-# =========================================================
-
-def password_hash(password):
-    password = str(password or "")
-    salt = os.urandom(16)
-
-    digest = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        salt,
-        PBKDF2_ITERATIONS
+if USE_POSTGRES:
+    DATABASE_URL = DATABASE_URL.replace(
+        "postgres://", "postgresql://", 1
     )
-
-    return (
-        f"pbkdf2_sha256${PBKDF2_ITERATIONS}"
-        f"${salt.hex()}${digest.hex()}"
-    )
-
-
-def verify_password(password, stored_hash):
-    if not password or not stored_hash:
-        return False
 
     try:
-        algorithm, iterations, salt_hex, digest_hex = stored_hash.split("$")
-
-        if algorithm != "pbkdf2_sha256":
-            return False
-
-        actual = hashlib.pbkdf2_hmac(
-            "sha256",
-            str(password).encode("utf-8"),
-            bytes.fromhex(salt_hex),
-            int(iterations)
-        )
-
-        return hmac.compare_digest(
-            actual,
-            bytes.fromhex(digest_hex)
-        )
-
-    except Exception:
-        return False
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+    except ImportError as exc:
+        raise RuntimeError(
+            "PostgreSQL requires psycopg2-binary in requirements.txt"
+        ) from exc
 
 
 # =========================================================
-# DATABASE CONNECTION
+# CONNECTION
 # =========================================================
+
+def connect():
+    if USE_POSTGRES:
+        return psycopg2.connect(
+            DATABASE_URL,
+            cursor_factory=RealDictCursor,
+            connect_timeout=15
+        )
+
+    connection = sqlite3.connect(
+        DATABASE_PATH,
+        timeout=30
+    )
+
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+
+    return connection
+
 
 @contextmanager
 def database():
-    connection = None
-
-    if is_postgres():
-        try:
-            import psycopg
-            from psycopg.rows import dict_row
-
-            url = DATABASE_URL.replace(
-                "postgres://",
-                "postgresql://",
-                1
-            )
-
-            connection = psycopg.connect(
-                url,
-                row_factory=dict_row
-            )
-
-        except ImportError:
-            import psycopg2
-            from psycopg2.extras import RealDictCursor
-
-            url = DATABASE_URL.replace(
-                "postgres://",
-                "postgresql://",
-                1
-            )
-
-            connection = psycopg2.connect(url)
-            connection.cursor_factory = RealDictCursor
-
-    else:
-        connection = sqlite3.connect(
-            DATABASE_PATH,
-            timeout=30
-        )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 30000")
+    connection = connect()
 
     try:
         yield connection
@@ -136,312 +77,522 @@ def database():
 # SQL EXECUTION
 # =========================================================
 
-def execute(connection, query, params=()):
-    params = params or ()
+class CursorResult:
+    def __init__(self, cursor, lastrowid=None):
+        self.cursor = cursor
+        self.lastrowid = lastrowid
 
-    if is_postgres():
-        cursor = connection.cursor()
-        cursor.execute(query.replace("?", "%s"), params)
-        return cursor
+    def fetchone(self):
+        return self.cursor.fetchone()
 
-    return connection.execute(query, params)
+    def fetchall(self):
+        return self.cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self.cursor)
+
+    @property
+    def rowcount(self):
+        return self.cursor.rowcount
+
+
+def execute(connection, sql, params=()):
+    if not USE_POSTGRES:
+        return connection.execute(sql, params)
+
+    sql = sql.replace("?", "%s")
+
+    is_account_insert = (
+        sql.strip().upper().startswith("INSERT INTO ACCOUNTS")
+        and "RETURNING" not in sql.upper()
+    )
+
+    if is_account_insert:
+        sql = sql.rstrip().rstrip(";") + " RETURNING id"
+
+    cursor = connection.cursor()
+    cursor.execute(sql, params)
+
+    inserted_id = None
+
+    if is_account_insert:
+        row = cursor.fetchone()
+
+        if row:
+            inserted_id = row["id"]
+
+    return CursorResult(cursor, inserted_id)
 
 
 # =========================================================
-# COLUMN MIGRATIONS
+# PASSWORD SECURITY
 # =========================================================
 
-def _columns(connection, table):
-    if is_postgres():
-        rows = execute(
-            connection,
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-            AND table_name = ?
-            """,
-            (table,)
-        ).fetchall()
-
-        return {row["column_name"] for row in rows}
-
-    rows = connection.execute(
-        f"PRAGMA table_info({table})"
-    ).fetchall()
-
-    return {row["name"] for row in rows}
+PASSWORD_ITERATIONS = 200000
 
 
-def _add_column(connection, table, column, definition):
-    if column in _columns(connection, table):
-        return
+def password_hash(password):
+    if not isinstance(password, str):
+        raise ValueError("Password must be text.")
+
+    salt = secrets.token_bytes(16)
+
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        PASSWORD_ITERATIONS
+    )
+
+    return (
+        f"pbkdf2_sha256${PASSWORD_ITERATIONS}"
+        f"${salt.hex()}${digest.hex()}"
+    )
+
+
+def verify_password(password, stored_hash):
+    if not password or not stored_hash:
+        return False
+
+    try:
+        parts = stored_hash.split("$")
+
+        if len(parts) == 4:
+            algorithm, iterations, salt_hex, digest_hex = parts
+
+            if algorithm != "pbkdf2_sha256":
+                return False
+
+        elif len(parts) == 3:
+            # Compatibility with an older hash format.
+            algorithm, iterations, combined = parts
+
+            if algorithm != "pbkdf2_sha256":
+                return False
+
+            salt_hex = combined[:32]
+            digest_hex = combined[32:]
+
+        else:
+            return False
+
+        iterations = int(iterations)
+
+        if not 10000 <= iterations <= 2000000:
+            return False
+
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+
+        actual = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            iterations
+        )
+
+        return hmac.compare_digest(actual, expected)
+
+    except (ValueError, TypeError, UnicodeError):
+        return False
+
+
+# =========================================================
+# DEVICE ID
+# =========================================================
+
+def normalize_device_id(device_id):
+    if not isinstance(device_id, str):
+        raise ValueError("Device ID is required.")
+
+    device_id = device_id.strip().upper()
+
+    if not device_id:
+        raise ValueError("Device ID is required.")
+
+    if len(device_id) < 8:
+        raise ValueError("Device ID must contain at least 8 characters.")
+
+    if len(device_id) > 200:
+        raise ValueError("Device ID is too long.")
+
+    if not re.fullmatch(r"[A-Z0-9._:-]+", device_id):
+        raise ValueError("Device ID contains invalid characters.")
+
+    return device_id
+
+
+def find_account_by_device_id(connection, device_id):
+    device_id = normalize_device_id(device_id)
+
+    return execute(
+        connection,
+        """
+        SELECT *
+        FROM accounts
+        WHERE device_id = ?
+        LIMIT 1
+        """,
+        (device_id,)
+    ).fetchone()
+
+
+def bind_account_device(
+    connection,
+    account_id,
+    device_id,
+    device_name=""
+):
+    device_id = normalize_device_id(device_id)
+
+    existing = execute(
+        connection,
+        """
+        SELECT id FROM accounts
+        WHERE device_id = ? AND id != ?
+        LIMIT 1
+        """,
+        (device_id, account_id)
+    ).fetchone()
+
+    if existing:
+        raise ValueError("This Device ID is already registered.")
 
     execute(
         connection,
-        f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        """
+        UPDATE accounts
+        SET device_id = ?,
+            device_name = ?,
+            device_activated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (device_id, device_name or "", account_id)
     )
 
 
 # =========================================================
-# INITIALIZE DATABASE
+# CLIENT SESSIONS
+# =========================================================
+
+def create_client_session(
+    connection,
+    account_id,
+    device_id,
+    device_name=""
+):
+    device_id = normalize_device_id(device_id)
+
+    token = secrets.token_urlsafe(48)
+
+    execute(
+        connection,
+        """
+        INSERT INTO client_sessions (
+            account_id,
+            session_token,
+            device_id,
+            created_at,
+            last_seen
+        )
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """,
+        (account_id, token, device_id)
+    )
+
+    execute(
+        connection,
+        """
+        INSERT INTO client_devices (
+            account_id,
+            device_id,
+            device_name,
+            created_at,
+            last_seen
+        )
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """,
+        (account_id, device_id, device_name or "")
+    )
+
+    return token
+
+
+# =========================================================
+# DATABASE INITIALIZATION
 # =========================================================
 
 def init_db():
-    pk = id_column()
+
+    if USE_POSTGRES:
+        id_type = "BIGSERIAL PRIMARY KEY"
+        integer_type = "BIGINT"
+    else:
+        id_type = "INTEGER PRIMARY KEY AUTOINCREMENT"
+        integer_type = "INTEGER"
 
     with database() as connection:
 
         # -------------------------------------------------
-        # ADMIN USERS
+        # ADMINS
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS admins (
-                id {pk},
+                id {id_type},
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
                 created TEXT
             )
-        """)
+            """
+        )
 
         # -------------------------------------------------
-        # VPN ACCOUNTS
+        # ACCOUNTS
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS accounts (
-                id {pk},
-                username TEXT UNIQUE,
-                password_hash TEXT,
-                device_id TEXT UNIQUE,
-                device_name TEXT,
-                protocol TEXT,
+                id {id_type},
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                protocol TEXT NOT NULL,
                 expires TEXT,
                 status TEXT DEFAULT 'Active',
                 created TEXT,
-                password_text TEXT,
-                config_json TEXT,
-                creator_name TEXT,
-                ip_limit INTEGER DEFAULT 1,
-                ended INTEGER DEFAULT 0,
+                password_text TEXT DEFAULT '',
+                config_json TEXT DEFAULT '{{}}',
+                creator_name TEXT DEFAULT '',
+                ip_limit INTEGER DEFAULT 0,
+                ended TEXT,
                 dead_reason TEXT,
-                quota_bytes BIGINT DEFAULT 0,
-                traffic_used_bytes BIGINT DEFAULT 0
+                quota_bytes {integer_type} DEFAULT 0,
+                traffic_used_bytes {integer_type} DEFAULT 0,
+                device_id TEXT,
+                device_activated_at TEXT,
+                device_name TEXT DEFAULT ''
             )
-        """)
+            """
+        )
+
+        # -------------------------------------------------
+        # MIGRATE EXISTING ACCOUNTS
+        # -------------------------------------------------
 
         account_columns = {
             "username": "TEXT",
             "password_hash": "TEXT",
-            "device_id": "TEXT",
-            "device_name": "TEXT",
-            "protocol": "TEXT",
+            "protocol": "TEXT DEFAULT 'VLESS'",
             "expires": "TEXT",
             "status": "TEXT DEFAULT 'Active'",
             "created": "TEXT",
-            "password_text": "TEXT",
-            "config_json": "TEXT",
-            "creator_name": "TEXT",
-            "ip_limit": "INTEGER DEFAULT 1",
-            "ended": "INTEGER DEFAULT 0",
+            "password_text": "TEXT DEFAULT ''",
+            "config_json": "TEXT DEFAULT '{}'",
+            "creator_name": "TEXT DEFAULT ''",
+            "ip_limit": "INTEGER DEFAULT 0",
+            "ended": "TEXT",
             "dead_reason": "TEXT",
-            "quota_bytes": "BIGINT DEFAULT 0",
-            "traffic_used_bytes": "BIGINT DEFAULT 0"
+            "quota_bytes": f"{integer_type} DEFAULT 0",
+            "traffic_used_bytes": f"{integer_type} DEFAULT 0",
+            "device_id": "TEXT",
+            "device_activated_at": "TEXT",
+            "device_name": "TEXT DEFAULT ''"
         }
 
-        for column, definition in account_columns.items():
-            _add_column(
+        if USE_POSTGRES:
+            rows = execute(
                 connection,
-                "accounts",
-                column,
-                definition
-            )
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'accounts'
+                """
+            ).fetchall()
+
+            existing_columns = {
+                row["column_name"] for row in rows
+            }
+
+        else:
+            rows = execute(
+                connection,
+                "PRAGMA table_info(accounts)"
+            ).fetchall()
+
+            existing_columns = {
+                row["name"] for row in rows
+            }
+
+        for column, definition in account_columns.items():
+            if column not in existing_columns:
+                execute(
+                    connection,
+                    f"ALTER TABLE accounts ADD COLUMN {column} {definition}"
+                )
 
         # -------------------------------------------------
         # CLIENT SESSIONS
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS client_sessions (
-                id {pk},
-                account_id BIGINT NOT NULL,
+                id {id_type},
+                account_id {integer_type} NOT NULL,
                 session_token TEXT UNIQUE NOT NULL,
                 device_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                last_seen TEXT,
-                FOREIGN KEY(account_id)
-                    REFERENCES accounts(id)
-                    ON DELETE CASCADE
+                created_at TEXT,
+                last_seen TEXT
             )
-        """)
+            """
+        )
 
         # -------------------------------------------------
-        # REGISTERED DEVICES
+        # CLIENT DEVICES
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS client_devices (
-                id {pk},
-                account_id BIGINT NOT NULL,
+                id {id_type},
+                account_id {integer_type} NOT NULL,
                 device_id TEXT NOT NULL,
-                device_name TEXT,
-                created_at TEXT NOT NULL,
+                device_name TEXT DEFAULT '',
+                created_at TEXT,
                 last_seen TEXT,
-                UNIQUE(account_id, device_id),
-                FOREIGN KEY(account_id)
-                    REFERENCES accounts(id)
-                    ON DELETE CASCADE
+                UNIQUE(account_id, device_id)
             )
-        """)
+            """
+        )
 
         # -------------------------------------------------
         # TRAFFIC EVENTS
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS traffic_usage_events (
-                id {pk},
-                account_id BIGINT NOT NULL,
-                bytes_used BIGINT NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(account_id)
-                    REFERENCES accounts(id)
-                    ON DELETE CASCADE
+                id {id_type},
+                account_id {integer_type} NOT NULL,
+                bytes_used {integer_type} DEFAULT 0,
+                source TEXT DEFAULT '',
+                created_at TEXT
             )
-        """)
+            """
+        )
 
         # -------------------------------------------------
         # TRAFFIC SNAPSHOTS
         # -------------------------------------------------
 
-        execute(connection, f"""
+        execute(
+            connection,
+            f"""
             CREATE TABLE IF NOT EXISTS traffic_usage_snapshots (
-                id {pk},
-                account_id BIGINT NOT NULL,
-                traffic_used_bytes BIGINT NOT NULL DEFAULT 0,
-                snapshot_at TEXT NOT NULL,
-                FOREIGN KEY(account_id)
-                    REFERENCES accounts(id)
-                    ON DELETE CASCADE
+                id {id_type},
+                account_id {integer_type} NOT NULL,
+                traffic_used_bytes {integer_type} DEFAULT 0,
+                snapshot_at TEXT
             )
-        """)
+            """
+        )
 
         # -------------------------------------------------
         # INDEXES
         # -------------------------------------------------
 
-        indexes = [
+        execute(
+            connection,
             """
-            CREATE INDEX IF NOT EXISTS idx_accounts_device_id
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_accounts_device_id
             ON accounts(device_id)
-            """,
+            WHERE device_id IS NOT NULL AND device_id != ''
             """
-            CREATE INDEX IF NOT EXISTS idx_accounts_status
-            ON accounts(status)
-            """,
+        )
+
+        execute(
+            connection,
             """
-            CREATE INDEX IF NOT EXISTS idx_sessions_account
+            CREATE INDEX IF NOT EXISTS
+            idx_sessions_account
             ON client_sessions(account_id)
-            """,
             """
-            CREATE INDEX IF NOT EXISTS idx_sessions_device
+        )
+
+        execute(
+            connection,
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_sessions_device
             ON client_sessions(device_id)
-            """,
             """
-            CREATE INDEX IF NOT EXISTS idx_devices_device
+        )
+
+        execute(
+            connection,
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_devices_device
             ON client_devices(device_id)
-            """,
             """
-            CREATE INDEX IF NOT EXISTS idx_traffic_account
+        )
+
+        execute(
+            connection,
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_traffic_events_account
             ON traffic_usage_events(account_id)
-            """,
             """
-            CREATE INDEX IF NOT EXISTS idx_snapshots_account
-            ON traffic_usage_snapshots(account_id)
-            """
-        ]
+        )
 
-        for statement in indexes:
-            execute(connection, statement)
+        execute(
+            connection,
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_traffic_events_date
+            ON traffic_usage_events(created_at)
+            """
+        )
 
         # -------------------------------------------------
-        # ADMIN ENVIRONMENT LOGIN
+        # CREATE ADMIN ONLY IF ENVIRONMENT CREDENTIALS EXIST
         # -------------------------------------------------
 
-        admin_user = os.getenv("ADMIN_USER", "").strip()
-        admin_pass = os.getenv("ADMIN_PASS", "")
+        admin_count = execute(
+            connection,
+            "SELECT COUNT(*) AS n FROM admins"
+        ).fetchone()["n"]
 
-        if admin_user and admin_pass:
-            existing = execute(
+        admin_username = os.getenv("ADMIN_USER", "").strip()
+        admin_password = os.getenv("ADMIN_PASS", "")
+
+        if not admin_count and admin_username and admin_password:
+            execute(
                 connection,
-                "SELECT id FROM admins WHERE username = ?",
-                (admin_user,)
-            ).fetchone()
-
-            hashed_password = password_hash(admin_pass)
-
-            if existing:
-                execute(
-                    connection,
-                    """
-                    UPDATE admins
-                    SET password_hash = ?
-                    WHERE username = ?
-                    """,
-                    (hashed_password, admin_user)
+                """
+                INSERT INTO admins (
+                    username,
+                    password_hash,
+                    created
                 )
-            else:
-                execute(
-                    connection,
-                    """
-                    INSERT INTO admins
-                    (username, password_hash, created)
-                    VALUES (?, ?, ?)
-                    """,
-                    (
-                        admin_user,
-                        hashed_password,
-                        datetime.now(timezone.utc).isoformat()
-                    )
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                """,
+                (
+                    admin_username,
+                    password_hash(admin_password)
                 )
+            )
 
 
 # =========================================================
-# DEVICE ID HELPERS
+# END
 # =========================================================
-
-def normalize_device_id(device_id):
-    return str(device_id or "").strip()
-
-
-def device_id_exists(device_id, exclude_account_id=None):
-    device_id = normalize_device_id(device_id)
-
-    if not device_id:
-        return False
-
-    with database() as connection:
-        if exclude_account_id is None:
-            row = execute(
-                connection,
-                """
-                SELECT id FROM accounts
-                WHERE device_id = ?
-                LIMIT 1
-                """,
-                (device_id,)
-            ).fetchone()
-        else:
-            row = execute(
-                connection,
-                """
-                SELECT id FROM accounts
-                WHERE device_id = ?
-                AND id != ?
-                LIMIT 1
-                """,
-                (device_id, exclude_account_id)
-            ).fetchone()
-
-        return row is not None
