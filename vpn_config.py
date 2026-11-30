@@ -1,34 +1,37 @@
 
-import base64
 import json
+import base64
+import uuid
 from urllib.parse import (
     urlparse,
     parse_qs,
-    quote,
     unquote,
-    urlencode
+    quote
 )
 
 
+SUPPORTED_PROTOCOLS = {
+    "VLESS",
+    "VMESS",
+    "TROJAN",
+    "SHADOWSOCKS"
+}
+
+
 def format_bytes(value):
-    try:
-        value = max(0, float(value or 0))
-    except (ValueError, TypeError):
-        value = 0
+    value = float(value or 0)
 
-    units = ["B", "KB", "MB", "GB", "TB", "PB"]
-
-    for unit in units:
-        if value < 1024 or unit == "PB":
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024:
             return f"{value:.2f} {unit}"
         value /= 1024
 
     return f"{value:.2f} PB"
 
 
-def bytes_from_form(amount, unit):
+def bytes_from_form(value, unit="MB"):
     try:
-        amount = float(amount or 0)
+        amount = float(value or 0)
     except (ValueError, TypeError):
         raise ValueError("Invalid quota amount.")
 
@@ -36,12 +39,14 @@ def bytes_from_form(amount, unit):
         raise ValueError("Quota cannot be negative.")
 
     multipliers = {
+        "B": 1,
+        "KB": 1024,
         "MB": 1024 ** 2,
         "GB": 1024 ** 3,
         "TB": 1024 ** 4
     }
 
-    unit = str(unit or "GB").upper()
+    unit = str(unit).upper()
 
     if unit not in multipliers:
         raise ValueError("Invalid quota unit.")
@@ -49,339 +54,243 @@ def bytes_from_form(amount, unit):
     return int(amount * multipliers[unit])
 
 
-def _decode_base64(value):
-    value = str(value or "").strip()
+def _decode_vmess(link):
+    encoded = link[8:].strip()
 
-    if not value:
-        raise ValueError("Empty Base64 value.")
-
-    value = value.replace("-", "+").replace("_", "/")
-    value += "=" * (-len(value) % 4)
-
-    return base64.b64decode(value).decode("utf-8")
-
-
-def _encode_base64(value):
-    return base64.b64encode(
-        value.encode("utf-8")
-    ).decode("ascii")
-
-
-def _parse_port(value):
     try:
-        port = int(value)
-    except (ValueError, TypeError):
-        raise ValueError("Invalid server port.")
+        padded = encoded + "=" * (-len(encoded) % 4)
+        raw = base64.urlsafe_b64decode(padded)
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("Invalid VMess configuration.")
 
-    if not 1 <= port <= 65535:
-        raise ValueError("Port must be between 1 and 65535.")
-
-    return port
-
-
-def _parse_authority(authority):
-    parsed = urlparse("//" + authority)
-
-    if not parsed.hostname or not parsed.port:
-        raise ValueError("Invalid server address.")
-
-    return parsed.hostname, _parse_port(parsed.port)
-
-
-def _parse_query(query):
-    return {
-        key: values[-1]
-        for key, values in parse_qs(
-            query,
-            keep_blank_values=True
-        ).items()
-    }
-
-
-def _parse_uri(link):
-    parsed = urlparse(link)
-
-    protocol = parsed.scheme.upper()
-
-    if protocol not in ("VLESS", "TROJAN"):
-        raise ValueError("Unsupported URI protocol.")
-
-    if not parsed.hostname or not parsed.port:
-        raise ValueError("Configuration is missing server or port.")
-
-    secret = unquote(parsed.username or "")
-
-    if not secret:
-        raise ValueError("Configuration credential is missing.")
-
-    query = _parse_query(parsed.query)
-
-    security = query.get("security", "none").lower()
-    transport = query.get("type", "tcp").lower()
-
-    config = {
-        "protocol": protocol,
-        "mode": "clipboard",
-        "profile_name": unquote(parsed.fragment or ""),
-        "server": parsed.hostname,
-        "port": _parse_port(parsed.port),
-        "secret": secret,
-        "transport": transport,
-        "security": security,
-        "sni": query.get("sni", ""),
-        "host": query.get("host", ""),
-        "path": query.get("path", ""),
-        "flow": query.get("flow", ""),
-        "public_key": query.get("pbk", ""),
-        "short_id": query.get("sid", ""),
-        "fingerprint": query.get("fp", ""),
-        "ALPN": query.get("alpn", ""),
-        "service_name": query.get("serviceName", ""),
-        "encryption": query.get("encryption", ""),
-        "mux": "false"
-    }
-
-    if security == "reality" and protocol != "VLESS":
-        raise ValueError("REALITY is only supported for VLESS.")
-
-    if security == "reality" and not config["public_key"]:
-        raise ValueError("REALITY public key is missing.")
-
-    return config
-
-
-def _parse_vmess(link):
-    encoded = link[len("vmess://"):].strip()
-
-    data = json.loads(_decode_base64(encoded))
-
-    server = data.get("add") or data.get("server")
+    server = data.get("add")
     port = data.get("port")
-    secret = data.get("id") or data.get("uuid")
+    secret = data.get("id")
 
     if not server or not port or not secret:
         raise ValueError("VMess configuration is incomplete.")
 
     return {
         "protocol": "VMESS",
-        "mode": "clipboard",
-        "profile_name": data.get("ps", "VMess Account"),
-        "server": str(server),
-        "port": _parse_port(port),
-        "secret": str(secret),
-        "transport": str(data.get("net", "tcp")).lower(),
-        "security": str(data.get("tls", "none")).lower(),
+        "server": server,
+        "port": int(port),
+        "secret": secret,
+        "transport": data.get("net", "tcp").lower(),
+        "security": data.get("tls", "none").lower(),
         "sni": data.get("sni", ""),
-        "host": data.get("host", ""),
         "path": data.get("path", ""),
+        "host": data.get("host", ""),
         "flow": "",
         "public_key": "",
         "short_id": "",
         "fingerprint": "",
-        "ALPN": data.get("alpn", ""),
+        "alpn": "",
         "service_name": "",
-        "alter_id": data.get("aid", "0"),
-        "encryption": data.get("scy", "auto"),
-        "mux": "false"
+        "method": "",
+        "proxy": False,
+        "proxy_port": 8080,
+        "mux": False,
+        "name": data.get("ps", "VMess")
     }
 
 
-def _parse_shadowsocks(link):
-    value = link[len("ss://"):].strip()
+def _decode_shadowsocks(link):
+    value = link[len("ss://"):].split("#", 1)[0]
 
-    fragment = ""
-    if "#" in value:
-        value, fragment = value.split("#", 1)
+    try:
+        if "@" not in value:
+            padded = value + "=" * (-len(value) % 4)
+            decoded = base64.urlsafe_b64decode(padded).decode()
+            value = decoded
 
-    value = value.split("?", 1)[0]
+        credentials, address = value.rsplit("@", 1)
 
-    if "@" not in value:
-        decoded = _decode_base64(value)
-        value = decoded
+        if ":" not in credentials:
+            padded = credentials + "=" * (-len(credentials) % 4)
+            credentials = base64.urlsafe_b64decode(
+                padded
+            ).decode()
 
-    if "@" not in value:
-        raise ValueError("Invalid Shadowsocks link.")
+        method, secret = credentials.split(":", 1)
+        parsed = urlparse("ss://" + address)
 
-    credentials, server_part = value.rsplit("@", 1)
+        server = parsed.hostname
+        port = parsed.port
 
-    if ":" not in credentials:
-        credentials = _decode_base64(credentials)
+    except Exception:
+        raise ValueError("Invalid Shadowsocks configuration.")
 
-    method, password = credentials.split(":", 1)
-
-    if not method or not password:
-        raise ValueError("Shadowsocks method or password is missing.")
-
-    server, port = _parse_authority(server_part)
+    if not server or not port or not method or not secret:
+        raise ValueError("Shadowsocks configuration is incomplete.")
 
     return {
         "protocol": "SHADOWSOCKS",
-        "mode": "clipboard",
-        "profile_name": unquote(fragment) or "Shadowsocks Account",
         "server": server,
-        "port": port,
-        "secret": password,
+        "port": int(port),
+        "secret": secret,
         "method": method,
         "transport": "tcp",
         "security": "none",
         "sni": "",
-        "host": "",
         "path": "",
+        "host": "",
         "flow": "",
         "public_key": "",
         "short_id": "",
         "fingerprint": "",
-        "ALPN": "",
+        "alpn": "",
         "service_name": "",
-        "mux": "false"
+        "proxy": False,
+        "proxy_port": 8080,
+        "mux": False,
+        "name": "Shadowsocks"
     }
 
 
-def decode_config(link):
-    if not isinstance(link, str):
-        return None
+def decode_config(value):
+    link = str(value or "").strip()
 
-    link = link.strip()
+    if not link:
+        raise ValueError("Configuration is empty.")
 
-    if not link or len(link) > 50000:
-        return None
+    if link.startswith("vmess://"):
+        return _decode_vmess(link)
 
-    try:
-        if link.startswith("vmess://"):
-            return _parse_vmess(link)
+    if link.startswith("ss://"):
+        return _decode_shadowsocks(link)
 
-        if link.startswith("vless://"):
-            return _parse_uri(link)
+    if link.startswith(("vless://", "trojan://")):
 
-        if link.startswith("trojan://"):
-            return _parse_uri(link)
-
-        if link.startswith("ss://"):
-            return _parse_shadowsocks(link)
-
-    except Exception:
-        return None
-
-    return None
-
-
-def make_config(config):
-    if not isinstance(config, dict):
-        return None
-
-    try:
-        protocol = str(config.get("protocol", "")).upper()
-
-        server = str(config.get("server", "")).strip()
-        port = _parse_port(config.get("port"))
-        secret = str(config.get("secret", "")).strip()
-
-        if not server or not secret:
-            return None
-
-        name = str(
-            config.get("profile_name") or "PRIME NET VPN"
+        protocol = (
+            "VLESS" if link.startswith("vless://")
+            else "TROJAN"
         )
 
-        if protocol == "VLESS":
-            query = {
-                "type": config.get("transport", "tcp"),
-                "security": config.get("security", "none")
-            }
+        parsed = urlparse(link)
+        query = parse_qs(parsed.query)
 
-            optional = {
-                "sni": "sni",
-                "host": "host",
-                "path": "path",
-                "flow": "flow",
-                "public_key": "pbk",
-                "short_id": "sid",
-                "fingerprint": "fp",
-                "ALPN": "alpn",
-                "service_name": "serviceName"
-            }
+        secret = unquote(parsed.username or "")
 
-            for source, target in optional.items():
-                value = str(config.get(source, "") or "").strip()
-                if value:
-                    query[target] = value
+        if not parsed.hostname or not parsed.port or not secret:
+            raise ValueError("Configuration is incomplete.")
 
-            query_string = urlencode(query)
+        security = query.get("security", ["none"])[0].lower()
 
-            return (
-                f"vless://{quote(secret, safe='')}"
-                f"@{server}:{port}?{query_string}"
-                f"#{quote(name)}"
-            )
+        transport = query.get(
+            "type",
+            ["tcp"]
+        )[0].lower()
 
-        if protocol == "TROJAN":
-            query = {
-                "type": config.get("transport", "tcp"),
-                "security": config.get("security", "tls")
-            }
+        return {
+            "protocol": protocol,
+            "server": parsed.hostname,
+            "port": int(parsed.port),
+            "secret": secret,
+            "transport": transport,
+            "security": security,
+            "sni": query.get("sni", [""])[0],
+            "path": query.get("path", [""])[0],
+            "host": query.get("host", [""])[0],
+            "flow": query.get("flow", [""])[0],
+            "public_key": query.get("pbk", [""])[0],
+            "short_id": query.get("sid", [""])[0],
+            "fingerprint": query.get("fp", [""])[0],
+            "alpn": query.get("alpn", [""])[0],
+            "service_name": query.get("serviceName", [""])[0],
+            "method": "",
+            "proxy": False,
+            "proxy_port": 8080,
+            "mux": False,
+            "name": unquote(parsed.fragment or protocol)
+        }
 
-            optional = {
-                "sni": "sni",
-                "host": "host",
-                "path": "path",
-                "ALPN": "alpn",
-                "service_name": "serviceName"
-            }
+    raise ValueError("Unsupported VPN configuration link.")
 
-            for source, target in optional.items():
-                value = str(config.get(source, "") or "").strip()
-                if value:
-                    query[target] = value
 
-            return (
-                f"trojan://{quote(secret, safe='')}"
-                f"@{server}:{port}?{urlencode(query)}"
-                f"#{quote(name)}"
-            )
+def make_config(data):
+    data = dict(data or {})
 
-        if protocol == "VMESS":
-            data = {
-                "v": "2",
-                "ps": name,
-                "add": server,
-                "port": str(port),
-                "id": secret,
-                "aid": str(config.get("alter_id", "0")),
-                "scy": str(config.get("encryption", "auto")),
-                "net": str(config.get("transport", "tcp")),
-                "type": "none",
-                "host": str(config.get("host", "")),
-                "path": str(config.get("path", "")),
-                "tls": (
-                    "tls"
-                    if config.get("security") == "tls"
-                    else ""
-                ),
-                "sni": str(config.get("sni", "")),
-                "alpn": str(config.get("ALPN", ""))
-            }
+    protocol = str(
+        data.get("protocol", "")
+    ).upper()
 
-            encoded = _encode_base64(
-                json.dumps(data, separators=(",", ":"))
-            )
+    if protocol not in SUPPORTED_PROTOCOLS:
+        raise ValueError("Unsupported protocol.")
 
-            return "vmess://" + encoded
+    server = str(data.get("server", "")).strip()
+    secret = str(data.get("secret", "")).strip()
 
-        if protocol == "SHADOWSOCKS":
-            method = str(config.get("method", "")).strip()
+    try:
+        port = int(data.get("port"))
+    except (ValueError, TypeError):
+        raise ValueError("Invalid server port.")
 
-            if not method:
-                return None
+    if not server:
+        raise ValueError("Server address is required.")
 
-            credentials = f"{method}:{secret}"
-            encoded = _encode_base64(credentials)
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid server port.")
 
-            return (
-                f"ss://{encoded}@{server}:{port}"
-                f"#{quote(name)}"
-            )
+    if not secret:
+        raise ValueError("VPN secret is required.")
 
-    except Exception:
-        return None
+    transport = str(
+        data.get("transport", "tcp")
+    ).lower()
 
-    return None
+    security = str(
+        data.get("security", "none")
+    ).lower()
+
+    if transport not in (
+        "tcp", "ws", "grpc", "httpupgrade", "xhttp"
+    ):
+        raise ValueError("Unsupported transport.")
+
+    if security not in ("none", "tls", "reality"):
+        raise ValueError("Unsupported security.")
+
+    if protocol == "SHADOWSOCKS":
+        security = "none"
+        transport = "tcp"
+
+        if not data.get("method"):
+            raise ValueError("Shadowsocks method is required.")
+
+    if security == "reality":
+        if protocol != "VLESS":
+            raise ValueError("REALITY is supported only for VLESS.")
+
+        if not data.get("public_key"):
+            raise ValueError("REALITY public key is required.")
+
+    if security == "tls" and not data.get("sni"):
+        raise ValueError("TLS SNI is required.")
+
+    if transport == "grpc" and not data.get("service_name"):
+        raise ValueError("gRPC service name is required.")
+
+    result = {
+        "protocol": protocol,
+        "server": server,
+        "port": port,
+        "secret": secret,
+        "transport": transport,
+        "security": security,
+        "sni": str(data.get("sni", "")),
+        "path": str(data.get("path", "")),
+        "host": str(data.get("host", "")),
+        "flow": str(data.get("flow", "")),
+        "public_key": str(data.get("public_key", "")),
+        "short_id": str(data.get("short_id", "")),
+        "fingerprint": str(data.get("fingerprint", "")),
+        "alpn": str(data.get("alpn", "")),
+        "service_name": str(data.get("service_name", "")),
+        "method": str(data.get("method", "")),
+        "proxy": bool(data.get("proxy", False)),
+        "proxy_port": int(data.get("proxy_port") or 8080),
+        "mux": bool(data.get("mux", False))
+    }
+
+    return result
