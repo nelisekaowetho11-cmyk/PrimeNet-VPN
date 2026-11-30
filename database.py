@@ -93,6 +93,10 @@ class CursorResult:
     def rowcount(self):
         return self.cursor.rowcount
 
+    @property
+    def lastrowid(self):
+        return getattr(self.cursor, "lastrowid", None)
+
 
 def execute(connection, sql, params=()):
     if USE_POSTGRES:
@@ -233,7 +237,7 @@ def bind_account_device(
     if existing:
         raise ValueError("This Device ID is already registered.")
 
-    execute(
+    result = execute(
         connection,
         """
         UPDATE accounts
@@ -244,6 +248,9 @@ def bind_account_device(
         """,
         (device_id, device_name or "", account_id)
     )
+
+    if result.rowcount == 0:
+        raise ValueError("Account not found.")
 
 
 # =========================================================
@@ -259,7 +266,7 @@ def get_admin_by_username(connection, username):
         WHERE LOWER(username) = LOWER(?)
         LIMIT 1
         """,
-        (username.strip(),)
+        (str(username or "").strip(),)
     ).fetchone()
 
 
@@ -288,7 +295,9 @@ def create_admin(connection, username, password):
         raise ValueError("Username contains invalid characters.")
 
     if not isinstance(password, str) or len(password) < 8:
-        raise ValueError("Password must contain at least 8 characters.")
+        raise ValueError(
+            "Password must contain at least 8 characters."
+        )
 
     if get_admin_by_username(connection, username):
         raise ValueError("That username already exists.")
@@ -309,7 +318,7 @@ def create_admin(connection, username, password):
         (username, password_hash(password))
     )
 
-    return getattr(result, "lastrowid", None)
+    return result.lastrowid
 
 
 def deactivate_admin(connection, admin_id, owner_id):
@@ -493,9 +502,7 @@ def init_db():
 
     with database() as connection:
 
-        # -------------------------------------------------
         # ADMINS
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -525,9 +532,7 @@ def init_db():
             }
         )
 
-        # -------------------------------------------------
         # ACCOUNTS
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -579,9 +584,7 @@ def init_db():
             }
         )
 
-        # -------------------------------------------------
         # CLIENT SESSIONS
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -597,9 +600,7 @@ def init_db():
             """
         )
 
-        # -------------------------------------------------
         # CLIENT DEVICES
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -616,9 +617,7 @@ def init_db():
             """
         )
 
-        # -------------------------------------------------
         # TRAFFIC TABLES
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -645,9 +644,7 @@ def init_db():
             """
         )
 
-        # -------------------------------------------------
         # INDEXES
-        # -------------------------------------------------
 
         execute(
             connection,
@@ -695,9 +692,7 @@ def init_db():
             """
         )
 
-        # -------------------------------------------------
         # OWNER ACCOUNT
-        # -------------------------------------------------
 
         owner_username = os.getenv("ADMIN_USER", "").strip()
         owner_password = os.getenv("ADMIN_PASS", "")
@@ -721,7 +716,8 @@ def init_db():
                     (owner["id"],)
                 )
 
-                if not owner.get("password_hash"):
+                # Correctly handle missing or empty password hashes.
+                if not owner["password_hash"]:
                     execute(
                         connection,
                         """
