@@ -302,20 +302,23 @@ def create_admin(connection, username, password):
     if get_admin_by_username(connection, username):
         raise ValueError("That username already exists.")
 
+    hashed = password_hash(password)
+
     result = execute(
         connection,
         """
         INSERT INTO admins (
             username,
+            password,
             password_hash,
             role,
             is_active,
             session_version,
             created
         )
-        VALUES (?, ?, 'admin', 1, 0, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, 'admin', 1, 0, CURRENT_TIMESTAMP)
         """,
-        (username, password_hash(password))
+        (username, hashed, hashed)
     )
 
     return result.lastrowid
@@ -510,6 +513,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS admins (
                 id {id_type},
                 username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL DEFAULT '',
                 password_hash TEXT,
                 role TEXT DEFAULT 'admin',
                 is_active INTEGER DEFAULT 1,
@@ -524,6 +528,7 @@ def init_db():
             "admins",
             {
                 "username": "TEXT",
+                "password": "TEXT NOT NULL DEFAULT ''",
                 "password_hash": "TEXT",
                 "role": "TEXT DEFAULT 'admin'",
                 "is_active": "INTEGER DEFAULT 1",
@@ -705,49 +710,49 @@ def init_db():
             )
 
             if owner:
+                current_hash = owner["password_hash"]
+
+                if not current_hash:
+                    current_hash = password_hash(owner_password)
+
                 execute(
                     connection,
                     """
                     UPDATE admins
-                    SET role = 'owner',
+                    SET password = ?,
+                        password_hash = ?,
+                        role = 'owner',
                         is_active = 1
                     WHERE id = ?
                     """,
-                    (owner["id"],)
+                    (
+                        current_hash,
+                        current_hash,
+                        owner["id"]
+                    )
                 )
 
-                # Correctly handle missing or empty password hashes.
-                if not owner["password_hash"]:
-                    execute(
-                        connection,
-                        """
-                        UPDATE admins
-                        SET password_hash = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            password_hash(owner_password),
-                            owner["id"]
-                        )
-                    )
-
             else:
+                hashed = password_hash(owner_password)
+
                 execute(
                     connection,
                     """
                     INSERT INTO admins (
                         username,
+                        password,
                         password_hash,
                         role,
                         is_active,
                         session_version,
                         created
                     )
-                    VALUES (?, ?, 'owner', 1, 0, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, ?, 'owner', 1, 0, CURRENT_TIMESTAMP)
                     """,
                     (
                         owner_username,
-                        password_hash(owner_password)
+                        hashed,
+                        hashed
                     )
                 )
 
