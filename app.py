@@ -555,12 +555,11 @@ main{padding:25px;max-width:1450px;margin:0 auto;min-width:0}h1{font-size:25px;m
 .usage-ring{width:150px;height:150px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:4px auto 12px;background:conic-gradient(var(--blue) calc(var(--progress)*1%),#263e5d 0);display:grid;place-items:center;position:relative}
 .usage-ring:before{content:"";position:absolute;inset:10px;background:var(--panel);border-radius:50%}.ring-inside{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:5px;padding:5px}
 .ring-percent{font-size:24px;font-weight:900;color:var(--blue)}.ring-amount{font-size:13px;font-weight:bold;overflow-wrap:anywhere}.ring-label{font-size:13px;color:var(--muted);font-weight:bold}
-.avatar-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:14px 0}.avatar-choice{background:#0b1a30;border:1px solid var(--border);border-radius:12px;padding:10px;display:flex;align-items:center;justify-content:center;min-width:0}.avatar-choice.selected{border:2px solid var(--cyan);background:#123052}.avatar-choice img{width:76px;height:76px;border-radius:50%;object-fit:cover}
 .protocol-picker{display:flex;gap:10px;margin:12px 0 18px}.protocol-picker button{flex:1;background:#203957;border:1px solid var(--border)}.protocol-picker button.selected{background:linear-gradient(110deg,#168cff,#6255e9);border-color:#65bdff}
 .code-text{font-family:monospace;letter-spacing:.3px;color:#7dc5ff}
 .login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.login-card{width:100%;max-width:410px;background:var(--panel);border:1px solid #31547b;border-radius:20px;padding:28px;box-shadow:0 15px 55px #0007}
 .login-logo{height:105px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;margin-bottom:8px;line-height:1}.login-crown{font-size:28px;color:var(--gold);height:30px;text-shadow:0 2px 12px #d3ab4b55}.login-letter{font-size:72px;font-weight:900;color:var(--blue);text-shadow:0 4px 20px #168cff55;line-height:.9}
-@media(max-width:720px){main{padding:16px}.header{padding:0 12px}.brand{font-size:13px}.header-right .user-label{display:none}.form-grid{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stat{font-size:21px}.flash-area{padding:0 16px}.ring-grid{grid-template-columns:1fr}.avatar-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:720px){main{padding:16px}.header{padding:0 12px}.brand{font-size:13px}.header-right .user-label{display:none}.form-grid{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stat{font-size:21px}.flash-area{padding:0 16px}.ring-grid{grid-template-columns:1fr}}
 @media(max-width:390px){.grid{grid-template-columns:1fr}}
 </style></head><body>
 {% if admin %}
@@ -953,16 +952,36 @@ def administrators():
         try:
             username = request.form.get("username", "").strip()
             password = request.form.get("password", "")
+            if len(username) < 3 or len(username) > 60:
+                raise ValueError("Username must be between 3 and 60 characters.")
+            if len(password) < 8:
+                raise ValueError("Password must be at least 8 characters.")
             with database() as connection:
-                create_admin(connection, username, password)
+                existing = execute(
+                    connection, "SELECT id FROM admins WHERE LOWER(username) = LOWER(?) LIMIT 1",
+                    (username,)
+                ).fetchone()
+                if existing:
+                    raise ValueError("That administrator username already exists.")
+                # Older PostgreSQL databases have a NOT NULL `password` column
+                # as well as `password_hash`. Store the hash in both columns;
+                # never store the submitted password as plain text.
+                hashed_password = password_hash(password)
+                execute(
+                    connection,
+                    "INSERT INTO admins (username, password, password_hash, role, is_active, session_version, avatar_id) VALUES (?, ?, ?, 'admin', 1, 0, NULL)",
+                    (username, hashed_password, hashed_password)
+                )
                 created = as_dict(get_admin_by_username(connection, username))
                 if created:
                     available = ["1", "2", "3", "4", "6", "7", "8", "9", "10"]
-                    current_count = len([
-                        row for row in list_admins(connection)
-                        if row["role"] != "owner"
-                    ])
-                    chosen = available[(current_count - 1) % len(available)]
+                    assigned = {
+                        str(row.get("avatar_id")) for row in
+                        [as_dict(item) for item in list_admins(connection)]
+                        if row.get("role") != "owner" and row.get("avatar_id")
+                    }
+                    unused = [avatar_id for avatar_id in available if avatar_id not in assigned]
+                    chosen = unused[0] if unused else available[(len(assigned)) % len(available)]
                     execute(connection, "UPDATE admins SET avatar_id = ? WHERE id = ?", (chosen, created["id"]))
             flash("Administrator created successfully.", "success")
         except Exception as exc:
@@ -1009,11 +1028,8 @@ def administrator_deactivate(admin_id):
 PROFILE_TEMPLATE = r"""
 <h1>My Profile</h1><p class="muted">Your personal PRIME NET panel profile.</p>
 <div class="card"><div class="profile-head"><img class="avatar" src="{{ avatar.image }}" alt="Your avatar"><div><h2 style="margin:0">{{ username }}</h2><p class="muted" style="margin:6px 0">{{ role }}</p><span class="badge green">Account Active</span></div></div></div>
-<div class="card"><h2>Choose Your Avatar</h2><p class="muted small">Each login has its own saved avatar. Avatar artwork is displayed without names.</p>
-<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="username" value="{{ username }}"><input type="hidden" name="profile_action" value="avatar">
-<div class="avatar-grid">{% for item in avatars %}<button type="submit" name="avatar_id" value="{{ item.id }}" class="avatar-choice {{ 'selected' if item.id == avatar.id else '' }}"><img src="{{ item.image }}" alt="Avatar {{ item.id }}"></button>{% endfor %}</div></form></div>
 <div class="card"><h2>Edit Login Details</h2><div class="notice">Changing these details affects only your own panel login. It does not change other administrators or customer VPN accounts.</div>
-<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="avatar_id" value="{{ avatar.id }}"><label>Username</label><input name="username" value="{{ username }}" required minlength="3" maxlength="60">
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Username</label><input name="username" value="{{ username }}" required minlength="3" maxlength="60">
 <label>New Password</label><input type="password" name="new_password" minlength="8" placeholder="Leave empty to keep current password"><label>Confirm New Password</label><input type="password" name="confirm_password" minlength="8" placeholder="Repeat new password"><button>UPDATE MY LOGIN</button></form>
 <p class="muted small">For security, your existing password is never displayed.</p></div>
 """
@@ -1026,15 +1042,10 @@ def update_own_profile():
     username = request.form.get("username", "").strip()
     new_password = request.form.get("new_password", "")
     confirm = request.form.get("confirm_password", "")
-    selected = str(request.form.get("avatar_id", admin.get("avatar_id", "1")))
     if len(username) < 3 or len(username) > 60:
         raise ValueError("Username must contain 3 to 60 characters.")
     if not username.replace("_", "").replace("-", "").replace(".", "").isalnum():
         raise ValueError("Username can use letters, numbers, dots, underscores and hyphens.")
-    if admin.get("role") == "owner":
-        selected = OWNER_AVATAR_ID
-    elif selected not in AVATAR_BY_ID or selected == OWNER_AVATAR_ID:
-        raise ValueError("Choose one of the available administrator avatars.")
     if new_password:
         if len(new_password) < 8:
             raise ValueError("New password must contain at least 8 characters.")
@@ -1050,14 +1061,14 @@ def update_own_profile():
         if new_password:
             execute(
                 connection,
-                "UPDATE admins SET username = ?, password_hash = ?, avatar_id = ?, session_version = COALESCE(session_version, 0) + 1 WHERE id = ?",
-                (username, password_hash(new_password), selected, admin["id"])
+                "UPDATE admins SET username = ?, password_hash = ?, session_version = COALESCE(session_version, 0) + 1 WHERE id = ?",
+                (username, password_hash(new_password), admin["id"])
             )
         else:
             execute(
                 connection,
-                "UPDATE admins SET username = ?, avatar_id = ?, session_version = COALESCE(session_version, 0) + 1 WHERE id = ?",
-                (username, selected, admin["id"])
+                "UPDATE admins SET username = ?, session_version = COALESCE(session_version, 0) + 1 WHERE id = ?",
+                (username, admin["id"])
             )
         updated = as_dict(get_admin_by_id(connection, admin["id"]))
     # Keep this browser logged in while invalidating other sessions.
@@ -1068,12 +1079,13 @@ def update_own_profile():
 
 def profile_page(owner_only=False):
     admin = current_admin()
-    avatar_id = OWNER_AVATAR_ID if admin["role"] == "owner" else admin["avatar_id"]
+    avatar_id = OWNER_AVATAR_ID if admin["role"] == "owner" else str(admin.get("avatar_id") or "1")
+    if avatar_id not in AVATAR_BY_ID:
+        avatar_id = "1"
     avatar = AVATAR_BY_ID[avatar_id]
-    allowed = AVATARS if admin["role"] == "owner" else [item for item in AVATARS if item["id"] != OWNER_AVATAR_ID]
     content = render_content(
         PROFILE_TEMPLATE, csrf=csrf_token(), username=admin["username"],
-        role=admin["role"].upper(), avatar=avatar, avatars=allowed
+        role=admin["role"].upper(), avatar=avatar
     )
     return page("My Profile", content, "profile")
 
@@ -1086,18 +1098,7 @@ def profile():
             flash("Invalid request.", "error")
             return redirect(url_for("profile"))
         try:
-            if request.form.get("profile_action") == "avatar":
-                admin = current_admin()
-                selected = str(request.form.get("avatar_id", ""))
-                if admin["role"] == "owner":
-                    selected = OWNER_AVATAR_ID
-                elif selected not in AVATAR_BY_ID or selected == OWNER_AVATAR_ID:
-                    raise ValueError("Choose a valid administrator avatar.")
-                with database() as connection:
-                    execute(connection, "UPDATE admins SET avatar_id = ? WHERE id = ?", (selected, admin["id"]))
-                flash("Your avatar has been saved.", "success")
-            else:
-                update_own_profile()
+            update_own_profile()
             return redirect(url_for("profile"))
         except Exception as exc:
             flash(str(exc), "error")
