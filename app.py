@@ -1124,6 +1124,58 @@ def owner_login_method():
 # ANDROID CLIENT API
 # =========================================================
 
+
+@app.route("/api/client/trial/activate", methods=["POST"])
+def client_trial_activate():
+    """Verify a panel-issued trial code against the exact registered Device ID."""
+    data = request.get_json(silent=True) or {}
+    raw_code = str(data.get("trial_code") or data.get("code") or "").strip().upper()
+    if not raw_code or len(raw_code) > 80:
+        return jsonify({"success": False, "message": "Enter a valid trial code."}), 400
+
+    try:
+        device_id = normalize_device_id(data.get("device_id", ""))
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    with database() as connection:
+        row = execute(
+            connection,
+            "SELECT * FROM accounts WHERE UPPER(trial_code) = ? LIMIT 1",
+            (raw_code,)
+        ).fetchone()
+
+    if not row:
+        return jsonify({"success": False, "message": "Trial code was not found."}), 404
+
+    account = as_dict(row)
+    try:
+        registered_device_id = normalize_device_id(account.get("device_id", ""))
+    except ValueError:
+        return jsonify({"success": False, "message": "This trial code has no valid registered Device ID."}), 403
+
+    if not secrets.compare_digest(registered_device_id, device_id):
+        return jsonify({
+            "success": False,
+            "message": "This trial code is registered to a different device."
+        }), 403
+
+    status = account_status(account)
+    if status != "Active":
+        return jsonify({"success": False, "message": status}), 403
+
+    return jsonify({
+        "success": True,
+        "message": "Trial code verified for this device.",
+        "status": status,
+        "account_name": account.get("visible_name") or "",
+        "protocol": account.get("protocol") or "",
+        "expires": account.get("expires"),
+        "quota_bytes": int(account.get("quota_bytes") or 0),
+        "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
+    })
+
+
 @app.route("/api/client/config", methods=["POST"])
 def client_config():
     data = request.get_json(silent=True) or {}
