@@ -11,10 +11,8 @@ from flask import (
 )
 
 from database import (
-    database, execute, init_db, password_hash, verify_password,
-    get_admin_by_username, get_admin_by_id, create_admin,
-    deactivate_admin, list_admins, normalize_device_id,
-    find_account_by_device_id
+    database, execute, init_db, hash_password as password_hash, verify_password,
+    normalize_device_id, register_account_device, release_account_device,
 )
 from vpn_config import make_config, decode_config, bytes_from_form, format_bytes
 
@@ -108,6 +106,10 @@ def ensure_app_columns():
         admin_columns = table_columns(connection, "admins")
         if "avatar_id" not in admin_columns:
             execute(connection, "ALTER TABLE admins ADD COLUMN avatar_id TEXT DEFAULT '1'")
+        if "owner_admin_id" not in existing:
+            execute(connection, "ALTER TABLE accounts ADD COLUMN owner_admin_id INTEGER")
+        if "account_limit" not in existing:
+            execute(connection, "ALTER TABLE accounts ADD COLUMN account_limit INTEGER DEFAULT 1")
 
         # Owner gets the crowned portrait. Existing admin selections are retained.
         execute(
@@ -143,6 +145,8 @@ def ensure_app_columns():
             connection,
             "CREATE INDEX IF NOT EXISTS idx_traffic_events_created ON traffic_usage_events(created_at)"
         )
+        # Preserve existing account ownership where creator_name matches an admin.
+        execute(connection, "UPDATE accounts SET owner_admin_id = (SELECT id FROM admins WHERE admins.username = accounts.creator_name LIMIT 1) WHERE owner_admin_id IS NULL AND creator_name IS NOT NULL")
 
 
 ensure_app_columns()
@@ -154,6 +158,35 @@ ensure_app_columns()
 
 def as_dict(row):
     return dict(row) if row is not None else None
+
+
+def get_admin_by_id(connection, admin_id):
+    return execute(connection, "SELECT * FROM admins WHERE id = ? LIMIT 1", (admin_id,)).fetchone()
+
+
+def get_admin_by_username(connection, username):
+    return execute(connection, "SELECT * FROM admins WHERE LOWER(username) = LOWER(?) LIMIT 1", (username,)).fetchone()
+
+
+def list_admins(connection):
+    return execute(connection, "SELECT * FROM admins ORDER BY id").fetchall()
+
+
+def deactivate_admin(connection, admin_id, acting_owner_id):
+    if int(admin_id) == int(acting_owner_id):
+        raise ValueError("The owner account cannot be dismissed.")
+    execute(connection, "UPDATE admins SET is_active = 0, session_version = COALESCE(session_version, 0) + 1 WHERE id = ? AND role != 'owner'", (admin_id,))
+
+
+def find_account_by_device_id(connection, device_id):
+    device_id = normalize_device_id(device_id)
+    if not device_id:
+        return None
+    row = execute(connection, """SELECT a.* FROM client_devices d
+        JOIN accounts a ON a.id = d.account_id WHERE d.device_id = ? LIMIT 1""", (device_id,)).fetchone()
+    if row:
+        return row
+    return execute(connection, "SELECT * FROM accounts WHERE device_id = ? LIMIT 1", (device_id,)).fetchone()
 
 
 def current_admin():
@@ -240,29 +273,37 @@ def account_status(account):
 
 
 def get_accounts():
+    admin = current_admin()
     with database() as connection:
-        rows = execute(connection, "SELECT * FROM accounts ORDER BY id DESC").fetchall()
+        if admin and admin.get("role") != "owner":
+            rows = execute(connection, "SELECT * FROM accounts WHERE owner_admin_id = ? ORDER BY id DESC", (admin["id"],)).fetchall()
+        else:
+            rows = execute(connection, "SELECT * FROM accounts ORDER BY id DESC").fetchall()
     return [as_dict(row) for row in rows]
 
 
 def get_account(account_id):
+    admin = current_admin()
     with database() as connection:
-        row = execute(
-            connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1", (account_id,)
-        ).fetchone()
+        if admin and admin.get("role") != "owner":
+            row = execute(connection, "SELECT * FROM accounts WHERE id = ? AND owner_admin_id = ? LIMIT 1", (account_id, admin["id"])).fetchone()
+        else:
+            row = execute(connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1", (account_id,)).fetchone()
     return as_dict(row)
 
 
 def usage_total(start_date, end_date):
     start = datetime.combine(start_date, datetime.min.time()).strftime("%Y-%m-%d %H:%M:%S")
     end = datetime.combine(end_date, datetime.min.time()).strftime("%Y-%m-%d %H:%M:%S")
+    admin = current_admin()
     with database() as connection:
-        row = execute(
-            connection,
-            """SELECT COALESCE(SUM(bytes_used), 0) AS total
-               FROM traffic_usage_events WHERE created_at >= ? AND created_at < ?""",
-            (start, end)
-        ).fetchone()
+        if admin and admin.get("role") != "owner":
+            row = execute(connection, """SELECT COALESCE(SUM(e.bytes_used), 0) AS total
+                FROM traffic_usage_events e JOIN accounts a ON a.id = e.account_id
+                WHERE e.created_at >= ? AND e.created_at < ? AND a.owner_admin_id = ?""", (start, end, admin["id"])).fetchone()
+        else:
+            row = execute(connection, """SELECT COALESCE(SUM(bytes_used), 0) AS total
+                FROM traffic_usage_events WHERE created_at >= ? AND created_at < ?""", (start, end)).fetchone()
     return int(row["total"] or 0)
 
 
@@ -440,8 +481,11 @@ def save_account(method):
         expiry = parse_expiry(request.form.get("expires", ""))
         quota = bytes_from_form(request.form.get("quota", "0"), request.form.get("quota_unit", "GB"))
         ip_limit = int(request.form.get("ip_limit", "0"))
+        account_limit = int(request.form.get("account_limit", "1"))
         if ip_limit < 0:
             raise ValueError("IP limit cannot be negative.")
+        if not 1 <= account_limit <= 100:
+            raise ValueError("Device limit must be between 1 and 100.")
 
         if method == "Clipboard":
             link = request.form.get("config_link", "").strip()
@@ -492,8 +536,8 @@ def save_account(method):
         internal_username = "device_" + secrets.token_hex(12)
         internal_password = secrets.token_urlsafe(32)
         with database() as connection:
-            if find_account_by_device_id(connection, device_id):
-                raise ValueError("This Device ID already has an account.")
+            if device_id and find_account_by_device_id(connection, device_id):
+                raise ValueError("This Device ID is already registered to an account.")
             trial_code = make_trial_code(connection)
             execute(
                 connection,
@@ -502,16 +546,24 @@ def save_account(method):
                     password_text, config_json, creator_name, ip_limit,
                     quota_bytes, traffic_used_bytes, device_id,
                     device_activated_at, device_name, visible_name,
-                    creation_method, trial_code
+                    creation_method, trial_code, owner_admin_id, account_limit
                 ) VALUES (?, ?, ?, ?, 'Active', CURRENT_TIMESTAMP, '', ?, ?, ?,
-                          ?, 0, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?)""",
+                          ?, 0, ?, CASE WHEN COALESCE(?, '') = '' THEN NULL ELSE CURRENT_TIMESTAMP END, ?, ?, ?, ?, ?, ?)""",
                 (
                     internal_username, password_hash(internal_password), config["protocol"],
                     expiry.isoformat() if expiry else None, json.dumps(config),
-                    admin["username"], ip_limit, quota, device_id,
-                    request.form.get("device_name", "").strip(), visible_name, method, trial_code,
+                    admin["username"], ip_limit, quota, device_id, device_id,
+                    request.form.get("device_name", "").strip() or None, visible_name, method, trial_code,
+                    admin["id"], account_limit,
                 )
             )
+            if device_id:
+                account_row = execute(connection, "SELECT id FROM accounts WHERE trial_code = ?", (trial_code,)).fetchone()
+                execute(connection, """INSERT INTO client_devices
+                    (account_id, device_id, device_name, created_at, last_seen)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT(account_id, device_id) DO NOTHING""",
+                    (account_row["id"], device_id, request.form.get("device_name", "").strip() or None))
         flash(f"{visible_name} was activated. Trial code: {trial_code}", "success")
         return redirect(url_for("accounts_page"))
     except Exception as exc:
@@ -677,10 +729,10 @@ CLIPBOARD_TEMPLATE = r"""
 <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
 <h2>VPN Account Link</h2><label>Paste Account Link</label><textarea name="config_link" required placeholder="vless://, vmess://, trojan:// or ss://"></textarea>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100" placeholder="Example: MTN PREMIUM">
-<label>Customer Device ID</label><input name="device_id" required placeholder="Customer Device ID"><label>Device Name (optional)</label><input name="device_name" placeholder="Customer device">
+<label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to let the first customer device register"><label>Device Name (optional)</label><input name="device_name" placeholder="Customer device">
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <p class="muted small">A quota of 0 means unlimited. An empty expiry date means no expiry.</p><button>ACTIVATE ACCOUNT</button></form></div>
 """
 
@@ -707,10 +759,10 @@ MANUAL_TEMPLATE = r"""
 <label style="display:flex;align-items:center;gap:10px"><input type="checkbox" name="mux" style="width:auto;margin:0"> Enable MUX</label>
 <div class="notice">Proxy is saved with port 8080. If only a hostname is entered, :8080 is added. For Trojan, enter its password in the UUID field.</div>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
-<label>Customer Device ID</label><input name="device_id" required><label>Device Name (optional)</label><input name="device_name">
+<label>Customer Device ID (optional)</label><input name="device_id"><label>Device Name (optional)</label><input name="device_name">
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <button>ACTIVATE ACCOUNT</button></form></div>
 <script>function chooseProtocol(v){document.getElementById('protocol').value=v;document.getElementById('vlessButton').classList.toggle('selected',v==='VLESS');document.getElementById('trojanButton').classList.toggle('selected',v==='TROJAN')}</script>
 """
@@ -729,11 +781,11 @@ JSON_TEMPLATE = r"""
 <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
 <label>JSON Configuration</label><textarea class="json-box" name="config_json" required placeholder="Paste complete JSON configuration"></textarea>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
-<label>Expiry Date</label><input type="date" name="expires"><label>Customer Device ID</label><input name="device_id" required>
+<label>Expiry Date</label><input type="date" name="expires"><label>Customer Device ID (optional)</label><input name="device_id">
 <label>Device Name (optional)</label><input name="device_name">
 <div class="form-grid"><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <p class="muted small">Supports normalized protocol JSON and Xray/V2Ray outbounds for VLESS, VMess, Trojan and Shadowsocks.</p><button>ACTIVATE ACCOUNT</button></form></div>
 """
 
@@ -799,13 +851,16 @@ def account_detail(account_id):
         config = {}
     quota = int(account.get("quota_bytes") or 0)
     used = int(account.get("traffic_used_bytes") or 0)
+    with database() as connection:
+        device_rows = execute(connection, "SELECT * FROM client_devices WHERE account_id = ? ORDER BY created_at", (account_id,)).fetchall()
+    devices = [as_dict(item) for item in device_rows]
     details = {
         "id": account["id"],
         "name": account.get("visible_name") or ("Account #" + str(account["id"])),
         "method": account.get("creation_method") or "Clipboard",
         "protocol": account.get("protocol") or "-",
         "status": account_status(account),
-        "device_id": account.get("device_id") or "-",
+        "device_id": account.get("device_id") or "Registered on first customer activation",
         "device_name": account.get("device_name") or "-",
         "activated": account.get("device_activated_at") or "-",
         "created": account.get("created") or "-",
@@ -818,13 +873,16 @@ def account_detail(account_id):
         "sni": config.get("sni", "-"), "proxy_address": config.get("proxy_address", "-"),
         "payload": config.get("payload", "-"), "trial_code": account.get("trial_code") or "",
         "stored_status": account.get("status") or "Active",
+        "devices": devices,
+        "device_limit": int(account.get("account_limit") or 1),
     }
     content = render_content(r"""
 <h1>{{ a.name }}</h1><p class="muted">Account #{{ a.id }} · {{ a.method }}</p>
 <div class="grid"><div class="card"><div class="stat-label">Status</div><div class="stat">{{ a.status }}</div></div><div class="card"><div class="stat-label">Data Used</div><div class="stat">{{ a.used }}</div></div><div class="card"><div class="stat-label">Data Limit</div><div class="stat">{{ a.quota }}</div></div></div>
 <div class="card"><h2>Trial Code</h2><p class="code-text" style="font-size:21px">{{ a.trial_code }}</p><button type="button" data-copy="{{ a.trial_code }}" onclick="copyText(this.dataset.copy,this)">COPY TRIAL CODE</button></div>
 <div class="card"><h2>Account Information</h2><p><b>Visible Name:</b> {{ a.name }}</p><p><b>Creation Method:</b> {{ a.method }}</p><p><b>Protocol:</b> {{ a.protocol }}</p><p><b>Customer Device ID:</b> {{ a.device_id }}</p><p><b>Device Name:</b> {{ a.device_name }}</p><p><b>Activated:</b> {{ a.activated }}</p><p><b>Created:</b> {{ a.created }}</p></div>
-<div class="card"><h2>Account Limits</h2><p><b>Expiry:</b> {{ a.expires }}</p><p><b>Data Limit:</b> {{ a.quota }}</p><p><b>Data Used:</b> {{ a.used }}</p><p><b>IP Limit:</b> {{ a.ip_limit }}</p></div>
+<div class="card"><h2>Account Limits</h2><p><b>Expiry:</b> {{ a.expires }}</p><p><b>Data Limit:</b> {{ a.quota }}</p><p><b>Data Used:</b> {{ a.used }}</p><p><b>IP Limit:</b> {{ a.ip_limit }}</p><p><b>Registered Devices:</b> {{ a.devices|length }} / {{ a.device_limit }}</p></div>
+<div class="card"><h2>Registered Devices</h2><div class="table-wrap"><table><thead><tr><th>Device ID</th><th>Device Name</th><th>Last Seen</th><th>Action</th></tr></thead><tbody>{% for d in a.devices %}<tr><td>{{ d.device_id }}</td><td>{{ d.device_name or '-' }}</td><td>{{ d.last_seen or '-' }}</td><td><form method="post" action="{{ url_for('remove_account_device', account_id=a.id, device_id=d.device_id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">REMOVE</button></form></td></tr>{% else %}<tr><td colspan="4">No devices registered yet.</td></tr>{% endfor %}</tbody></table></div></div>
 <div class="card"><h2>VPN Configuration</h2><p><b>Server:</b> {{ a.server }}</p><p><b>Port:</b> {{ a.port }}</p><p><b>Transport:</b> {{ a.transport }}</p><p><b>Security:</b> {{ a.security }}</p><p><b>SNI:</b> {{ a.sni }}</p><p><b>Proxy:</b> {{ a.proxy_address }}</p><p><b>Payload:</b> {{ a.payload }}</p></div>
 <div class="card"><h2>Add More Data</h2><p class="muted">Added data increases the assigned quota. An unlimited account becomes limited when data is added.</p>
 <form method="post" action="{{ url_for('add_account_quota', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Additional Data</label><input type="number" name="amount" min="0.000001" step="any" required><label>Unit</label><select name="unit"><option>B</option><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select><button>ADD DATA</button></form></div>
@@ -848,6 +906,8 @@ def account_redirect(account_id):
 @app.route("/accounts/<int:account_id>/renew", methods=["POST"])
 @login_required
 def renew_account(account_id):
+    if not get_account(account_id):
+        abort(404)
     if not check_csrf():
         flash("Invalid request.", "error")
         return account_redirect(account_id)
@@ -870,6 +930,8 @@ def renew_account(account_id):
 @app.route("/accounts/<int:account_id>/quota", methods=["POST"])
 @login_required
 def reset_quota(account_id):
+    if not get_account(account_id):
+        abort(404)
     if not check_csrf():
         flash("Invalid request.", "error")
         return account_redirect(account_id)
@@ -880,7 +942,7 @@ def reset_quota(account_id):
         )
         execute(
             connection,
-            "INSERT INTO traffic_usage_snapshots (account_id, traffic_used_bytes, snapshot_at) VALUES (?, 0, CURRENT_TIMESTAMP)",
+            "INSERT INTO traffic_usage_snapshots (account_id, bytes_used, snapshot_at) VALUES (?, 0, CURRENT_TIMESTAMP)",
             (account_id,)
         )
         execute(connection, "DELETE FROM traffic_usage_events WHERE account_id = ?", (account_id,))
@@ -891,6 +953,8 @@ def reset_quota(account_id):
 @app.route("/accounts/<int:account_id>/add-quota", methods=["POST"])
 @login_required
 def add_account_quota(account_id):
+    if not get_account(account_id):
+        abort(404)
     if not check_csrf():
         flash("Invalid request.", "error")
         return account_redirect(account_id)
@@ -935,6 +999,24 @@ def toggle_account(account_id):
         if status != "Active":
             execute(connection, "DELETE FROM client_sessions WHERE account_id = ?", (account_id,))
     flash("Account status updated.", "success")
+    return account_redirect(account_id)
+
+
+@app.route("/accounts/<int:account_id>/devices/<path:device_id>/remove", methods=["POST"])
+@login_required
+def remove_account_device(account_id, device_id):
+    if not check_csrf():
+        flash("Invalid request.", "error")
+        return account_redirect(account_id)
+    account = get_account(account_id)
+    if not account:
+        abort(404)
+    try:
+        if not release_account_device(account_id, device_id):
+            raise ValueError("Registered device was not found.")
+        flash("Device removed. Its slot is now available.", "success")
+    except Exception as exc:
+        flash(str(exc), "error")
     return account_redirect(account_id)
 
 
@@ -1149,20 +1231,17 @@ def client_trial_activate():
         return jsonify({"success": False, "message": "Trial code was not found."}), 404
 
     account = as_dict(row)
-    try:
-        registered_device_id = normalize_device_id(account.get("device_id", ""))
-    except ValueError:
-        return jsonify({"success": False, "message": "This trial code has no valid registered Device ID."}), 403
-
-    if not secrets.compare_digest(registered_device_id, device_id):
-        return jsonify({
-            "success": False,
-            "message": "This trial code is registered to a different device."
-        }), 403
+    if not device_id:
+        return jsonify({"success": False, "message": "A valid Device ID is required."}), 400
 
     status = account_status(account)
     if status != "Active":
         return jsonify({"success": False, "message": status}), 403
+
+    try:
+        register_account_device(account["id"], device_id, str(data.get("device_name") or "")[:120] or None)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 403
 
     return jsonify({
         "success": True,
@@ -1195,6 +1274,9 @@ def client_config():
             config = json.loads(account.get("config_json") or "{}")
         except (ValueError, TypeError):
             return jsonify({"success": False, "message": "Stored VPN configuration is invalid."}), 500
+        registered = execute(connection, "SELECT id FROM client_devices WHERE account_id = ? AND device_id = ?", (account["id"], device_id)).fetchone()
+        if not registered:
+            return jsonify({"success": False, "message": "Device ID is not registered. Activate the trial code first."}), 403
         token = secrets.token_urlsafe(48)
         execute(
             connection,
@@ -1204,16 +1286,8 @@ def client_config():
         )
         execute(
             connection,
-            """INSERT INTO client_devices (account_id, device_id, device_name, created_at, last_seen)
-               VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-               ON CONFLICT(account_id, device_id) DO UPDATE SET
-               device_name = excluded.device_name, last_seen = CURRENT_TIMESTAMP"""
-            if not USE_POSTGRES else
-            """INSERT INTO client_devices (account_id, device_id, device_name, created_at, last_seen)
-               VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-               ON CONFLICT(account_id, device_id) DO UPDATE SET
-               device_name = EXCLUDED.device_name, last_seen = CURRENT_TIMESTAMP""",
-            (account["id"], device_id, str(data.get("device_name") or "")[:120])
+            "UPDATE client_devices SET device_name = COALESCE(?, device_name), last_seen = CURRENT_TIMESTAMP WHERE account_id = ? AND device_id = ?",
+            (str(data.get("device_name") or "")[:120] or None, account["id"], device_id)
         )
     return jsonify({
         "success": True, "message": "Account activated.", "session_token": token,
@@ -1282,13 +1356,14 @@ def client_usage():
         saved = as_dict(saved)
         row = execute(connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1", (saved["account_id"],)).fetchone()
         account = as_dict(row)
-        if not account or account.get("device_id") != device_id:
+        registered = execute(connection, "SELECT id FROM client_devices WHERE account_id = ? AND device_id = ?", (saved["account_id"], device_id)).fetchone()
+        if not account or not registered:
             return jsonify({"success": False, "message": "Device/account mismatch."}), 403
         if account_status(account) != "Active":
             return jsonify({"success": False, "message": account_status(account)}), 403
         execute(
             connection,
-            "INSERT INTO traffic_usage_events (account_id, bytes_used, source, created_at) VALUES (?, ?, 'android_client', CURRENT_TIMESTAMP)",
+            "INSERT INTO traffic_usage_events (account_id, bytes_used, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
             (account["id"], amount)
         )
         execute(
