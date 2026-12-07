@@ -26,15 +26,12 @@ def connect():
     if USE_POSTGRES:
         try:
             import psycopg2
-            from psycopg2.extras import RealDictCursor
         except ImportError as exc:
             raise RuntimeError(
                 "Add psycopg2-binary to requirements.txt"
             ) from exc
 
-        conn = psycopg2.connect(DATABASE_URL)
-        conn.cursor_factory = RealDictCursor
-        return conn
+        return psycopg2.connect(DATABASE_URL)
 
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
@@ -63,9 +60,12 @@ class CursorResult:
 
 def execute(conn, sql, params=()):
     if USE_POSTGRES:
+        from psycopg2.extras import RealDictCursor
         sql = sql.replace("?", "%s")
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+    else:
+        cursor = conn.cursor()
 
-    cursor = conn.cursor()
     cursor.execute(sql, params)
     return CursorResult(cursor)
 
@@ -150,7 +150,11 @@ def _add_columns(conn, table, definitions):
 
 
 def _create_tables(conn):
-    id_type = "BIGSERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    id_type = (
+        "BIGSERIAL PRIMARY KEY"
+        if USE_POSTGRES
+        else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    )
     big_type = "BIGINT" if USE_POSTGRES else "INTEGER"
 
     statements = [
@@ -191,7 +195,8 @@ def _create_tables(conn):
             trial_code TEXT,
             avatar_id INTEGER,
             owner_admin_id {big_type},
-            account_limit INTEGER DEFAULT 1
+            account_limit INTEGER DEFAULT 1,
+            custom_message TEXT
         )
         """,
         f"""
@@ -209,6 +214,7 @@ def _create_tables(conn):
             id {id_type},
             account_id {big_type} NOT NULL,
             device_id TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT 'Android device',
             device_name TEXT,
             created_at TEXT,
             last_seen TEXT,
@@ -271,7 +277,8 @@ def _migrate_schema(conn):
         "trial_code": "TEXT",
         "avatar_id": "INTEGER",
         "owner_admin_id": big_type,
-        "account_limit": "INTEGER DEFAULT 1"
+        "account_limit": "INTEGER DEFAULT 1",
+        "custom_message": "TEXT"
     })
 
     _add_columns(conn, "client_sessions", {
@@ -285,6 +292,7 @@ def _migrate_schema(conn):
     _add_columns(conn, "client_devices", {
         "account_id": big_type,
         "device_id": "TEXT",
+        "name": "TEXT NOT NULL DEFAULT 'Android device'",
         "device_name": "TEXT",
         "created_at": "TEXT",
         "last_seen": "TEXT"
@@ -314,7 +322,6 @@ def _create_indexes(conn):
     for statement in statements:
         execute(conn, statement)
 
-
 def _migrate_legacy_devices(conn):
     rows = execute(
         conn,
@@ -325,22 +332,49 @@ def _migrate_legacy_devices(conn):
         """
     ).fetchall()
 
+    columns = _columns(conn, "client_devices")
+
     for row in rows:
+        device_id = normalize_device_id(row["device_id"])
+        if not device_id:
+            continue
+
+        now = utc_now()
+        device_name = (
+            row["device_name"]
+            or "Android device"
+        )
+
+        fields = ["account_id", "device_id"]
+        values = [row["id"], device_id]
+
+        if "name" in columns:
+            fields.append("name")
+            values.append(device_name)
+
+        if "device_name" in columns:
+            fields.append("device_name")
+            values.append(device_name)
+
+        if "created_at" in columns:
+            fields.append("created_at")
+            values.append(row["device_activated_at"] or now)
+
+        if "last_seen" in columns:
+            fields.append("last_seen")
+            values.append(now)
+
+        placeholders = ", ".join(["?"] * len(fields))
+        field_sql = ", ".join(fields)
+
         execute(
             conn,
-            """
-            INSERT INTO client_devices
-                (account_id, device_id, device_name, created_at, last_seen)
-            VALUES (?, ?, ?, ?, ?)
+            f"""
+            INSERT INTO client_devices ({field_sql})
+            VALUES ({placeholders})
             ON CONFLICT(account_id, device_id) DO NOTHING
             """,
-            (
-                row["id"],
-                row["device_id"],
-                row["device_name"],
-                row["device_activated_at"] or utc_now(),
-                utc_now()
-            )
+            tuple(values)
         )
 
 
@@ -431,7 +465,10 @@ def list_admins():
     with database() as conn:
         return execute(
             conn,
-            "SELECT id, username, role, is_active, created FROM admins ORDER BY id"
+            """
+            SELECT id, username, role, is_active, created
+            FROM admins ORDER BY id
+            """
         ).fetchall()
 
 
@@ -464,14 +501,17 @@ def reactivate_admin(admin_id):
 def get_account(account_id):
     with database() as conn:
         return execute(
-            conn, "SELECT * FROM accounts WHERE id = ?", (account_id,)
+            conn,
+            "SELECT * FROM accounts WHERE id = ?",
+            (account_id,)
         ).fetchone()
 
 
 def get_accounts():
     with database() as conn:
         return execute(
-            conn, "SELECT * FROM accounts ORDER BY id DESC"
+            conn,
+            "SELECT * FROM accounts ORDER BY id DESC"
         ).fetchall()
 
 
@@ -481,30 +521,39 @@ def find_account_by_device_id(device_id):
         return None
 
     with database() as conn:
-        return execute(
+        row = execute(
             conn,
             """
-            SELECT a.* FROM client_devices d
+            SELECT a.*
+            FROM client_devices d
             JOIN accounts a ON a.id = d.account_id
             WHERE d.device_id = ?
             LIMIT 1
             """,
             (device_id,)
-        ).fetchone() or execute(
+        ).fetchone()
+
+        if row:
+            return row
+
+        return execute(
             conn,
             "SELECT * FROM accounts WHERE device_id = ? LIMIT 1",
             (device_id,)
         ).fetchone()
-
 
 def register_account_device(account_id, device_id, device_name=None):
     device_id = normalize_device_id(device_id)
     if not device_id:
         raise ValueError("A valid Device ID is required.")
 
+    device_name = str(device_name or "Android device").strip()
+
     with database() as conn:
         account = execute(
-            conn, "SELECT * FROM accounts WHERE id = ?", (account_id,)
+            conn,
+            "SELECT * FROM accounts WHERE id = ?",
+            (account_id,)
         ).fetchone()
 
         if not account:
@@ -524,7 +573,11 @@ def register_account_device(account_id, device_id, device_name=None):
 
         legacy = execute(
             conn,
-            "SELECT id FROM accounts WHERE device_id = ? AND id != ? LIMIT 1",
+            """
+            SELECT id FROM accounts
+            WHERE device_id = ? AND id != ?
+            LIMIT 1
+            """,
             (device_id, account_id)
         ).fetchone()
 
@@ -543,7 +596,10 @@ def register_account_device(account_id, device_id, device_name=None):
         if not registered:
             count = execute(
                 conn,
-                "SELECT COUNT(*) AS total FROM client_devices WHERE account_id = ?",
+                """
+                SELECT COUNT(*) AS total
+                FROM client_devices WHERE account_id = ?
+                """,
                 (account_id,)
             ).fetchone()["total"]
 
@@ -552,14 +608,35 @@ def register_account_device(account_id, device_id, device_name=None):
                 raise ValueError("Device limit reached.")
 
             now = utc_now()
+            columns = _columns(conn, "client_devices")
+
+            fields = ["account_id", "device_id"]
+            values = [account_id, device_id]
+
+            if "name" in columns:
+                fields.append("name")
+                values.append(device_name)
+
+            if "device_name" in columns:
+                fields.append("device_name")
+                values.append(device_name)
+
+            if "created_at" in columns:
+                fields.append("created_at")
+                values.append(now)
+
+            if "last_seen" in columns:
+                fields.append("last_seen")
+                values.append(now)
+
+            placeholders = ", ".join(["?"] * len(fields))
             execute(
                 conn,
-                """
-                INSERT INTO client_devices
-                (account_id, device_id, device_name, created_at, last_seen)
-                VALUES (?, ?, ?, ?, ?)
+                f"""
+                INSERT INTO client_devices ({", ".join(fields)})
+                VALUES ({placeholders})
                 """,
-                (account_id, device_id, device_name, now, now)
+                tuple(values)
             )
 
         execute(
@@ -589,13 +666,19 @@ def release_account_device(account_id, device_id):
     with database() as conn:
         execute(
             conn,
-            "DELETE FROM client_sessions WHERE account_id = ? AND device_id = ?",
+            """
+            DELETE FROM client_sessions
+            WHERE account_id = ? AND device_id = ?
+            """,
             (account_id, device_id)
         )
 
         result = execute(
             conn,
-            "DELETE FROM client_devices WHERE account_id = ? AND device_id = ?",
+            """
+            DELETE FROM client_devices
+            WHERE account_id = ? AND device_id = ?
+            """,
             (account_id, device_id)
         )
 
@@ -603,7 +686,9 @@ def release_account_device(account_id, device_id):
             conn,
             """
             UPDATE accounts
-            SET device_id = NULL, device_name = NULL, device_activated_at = NULL
+            SET device_id = NULL,
+                device_name = NULL,
+                device_activated_at = NULL
             WHERE id = ? AND device_id = ?
             """,
             (account_id, device_id)
@@ -616,13 +701,18 @@ def list_account_devices(account_id):
     with database() as conn:
         return execute(
             conn,
-            "SELECT * FROM client_devices WHERE account_id = ? ORDER BY created_at",
+            """
+            SELECT * FROM client_devices
+            WHERE account_id = ?
+            ORDER BY created_at
+            """,
             (account_id,)
         ).fetchall()
 
 
 def create_client_session(account_id, device_id, device_name=None):
     register_account_device(account_id, device_id, device_name)
+
     token = secrets.token_urlsafe(48)
     now = utc_now()
 
@@ -648,8 +738,14 @@ def get_client_session(token):
         row = execute(
             conn,
             """
-            SELECT s.*, a.username, a.status, a.expires,
-                   a.quota_bytes, a.traffic_used_bytes
+            SELECT
+                s.*,
+                a.username,
+                a.status,
+                a.expires,
+                a.quota_bytes,
+                a.traffic_used_bytes,
+                a.custom_message
             FROM client_sessions s
             JOIN accounts a ON a.id = s.account_id
             WHERE s.session_token = ?
@@ -671,14 +767,18 @@ def get_client_session(token):
 def revoke_client_session(token):
     with database() as conn:
         execute(
-            conn, "DELETE FROM client_sessions WHERE session_token = ?", (token,)
+            conn,
+            "DELETE FROM client_sessions WHERE session_token = ?",
+            (token,)
         )
 
 
 def revoke_account_sessions(account_id):
     with database() as conn:
         execute(
-            conn, "DELETE FROM client_sessions WHERE account_id = ?", (account_id,)
+            conn,
+            "DELETE FROM client_sessions WHERE account_id = ?",
+            (account_id,)
         )
 
 
@@ -690,7 +790,8 @@ def record_traffic_usage(account_id, bytes_used):
             conn,
             """
             UPDATE accounts
-            SET traffic_used_bytes = COALESCE(traffic_used_bytes, 0) + ?
+            SET traffic_used_bytes =
+                COALESCE(traffic_used_bytes, 0) + ?
             WHERE id = ?
             """,
             (amount, account_id)
@@ -699,7 +800,8 @@ def record_traffic_usage(account_id, bytes_used):
         execute(
             conn,
             """
-            INSERT INTO traffic_usage_events (account_id, bytes_used, created_at)
+            INSERT INTO traffic_usage_events
+            (account_id, bytes_used, created_at)
             VALUES (?, ?, ?)
             """,
             (account_id, amount, utc_now())
@@ -708,6 +810,7 @@ def record_traffic_usage(account_id, bytes_used):
 
 def format_bytes(value):
     size = float(max(0, int(value or 0)))
+
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
             return f"{size:.2f} {unit}"
