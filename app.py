@@ -10,10 +10,19 @@ from flask import (
     render_template_string, jsonify, flash, abort
 )
 
-from database import (
-    database, execute, init_db, hash_password as password_hash, verify_password,
-    normalize_device_id, register_account_device, release_account_device,
-)
+import database as db_module
+
+# Support both helper names used by the earlier PrimeNet database versions.
+database = db_module.database
+execute = db_module.execute
+init_db = db_module.init_db
+password_hash = getattr(db_module, "hash_password", None) or getattr(db_module, "password_hash", None)
+if password_hash is None:
+    raise ImportError("database.py must define hash_password() or password_hash().")
+verify_password = db_module.verify_password
+normalize_device_id = db_module.normalize_device_id
+register_account_device = db_module.register_account_device
+release_account_device = db_module.release_account_device
 from vpn_config import make_config, decode_config, bytes_from_form, format_bytes
 
 
