@@ -675,9 +675,10 @@ def login():
             return redirect(url_for("login"))
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        # database.get_admin_by_username manages its own connection.
-        # Do not pass a connection argument; its signature is (username).
-        row = get_admin_by_username(username)
+        # Match the deployed database helper signature:
+        # get_admin_by_username(connection, username).
+        with database() as connection:
+            row = get_admin_by_username(connection, username)
         admin = as_dict(row)
 
         # Older PrimeNet PostgreSQL databases may store the password hash in
