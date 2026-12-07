@@ -484,6 +484,9 @@ def save_account(method):
         return redirect(request.path)
     try:
         device_id = normalize_device_id(request.form.get("device_id", ""))
+        custom_message = str(request.form.get("custom_message", "")).strip()
+        if len(custom_message) > 4000:
+            raise ValueError("Customer message must be 4,000 characters or fewer.")
         visible_name = request.form.get("visible_name", "").strip()
         if not visible_name or len(visible_name) > 100:
             raise ValueError("Enter an account visible name (maximum 100 characters).")
@@ -555,24 +558,24 @@ def save_account(method):
                     password_text, config_json, creator_name, ip_limit,
                     quota_bytes, traffic_used_bytes, device_id,
                     device_activated_at, device_name, visible_name,
-                    creation_method, trial_code, owner_admin_id, account_limit
+                    creation_method, trial_code, owner_admin_id, account_limit, custom_message
                 ) VALUES (?, ?, ?, ?, 'Active', CURRENT_TIMESTAMP, '', ?, ?, ?,
-                          ?, 0, ?, CASE WHEN COALESCE(?, '') = '' THEN NULL ELSE CURRENT_TIMESTAMP END, ?, ?, ?, ?, ?, ?)""",
+                          ?, 0, ?, CASE WHEN COALESCE(?, '') = '' THEN NULL ELSE CURRENT_TIMESTAMP END, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     internal_username, password_hash(internal_password), config["protocol"],
                     expiry.isoformat() if expiry else None, json.dumps(config),
                     admin["username"], ip_limit, quota, device_id, device_id,
                     request.form.get("device_name", "").strip() or None, visible_name, method, trial_code,
-                    admin["id"], account_limit,
+                    admin["id"], account_limit, custom_message,
                 )
             )
             if device_id:
                 account_row = execute(connection, "SELECT id FROM accounts WHERE trial_code = ?", (trial_code,)).fetchone()
+                saved_device_name = request.form.get("device_name", "").strip() or "Android device"
                 execute(connection, """INSERT INTO client_devices
-                    (account_id, device_id, device_name, created_at, last_seen)
-                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ON CONFLICT(account_id, device_id) DO NOTHING""",
-                    (account_row["id"], device_id, request.form.get("device_name", "").strip() or None))
+                    (account_id, device_id, name, device_name, created_at, last_seen)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                    (account_row["id"], device_id, saved_device_name, saved_device_name))
         flash(f"{visible_name} was activated. Trial code: {trial_code}", "success")
         return redirect(url_for("accounts_page"))
     except Exception as exc:
@@ -739,6 +742,7 @@ CLIPBOARD_TEMPLATE = r"""
 <h2>VPN Account Link</h2><label>Paste Account Link</label><textarea name="config_link" required placeholder="vless://, vmess://, trojan:// or ss://"></textarea>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100" placeholder="Example: MTN PREMIUM">
 <label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to let the first customer device register"><label>Device Name (optional)</label><input name="device_name" placeholder="Customer device">
+<label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
@@ -769,6 +773,7 @@ MANUAL_TEMPLATE = r"""
 <div class="notice">Proxy is saved with port 8080. If only a hostname is entered, :8080 is added. For Trojan, enter its password in the UUID field.</div>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
 <label>Customer Device ID (optional)</label><input name="device_id"><label>Device Name (optional)</label><input name="device_name">
+<label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
@@ -792,6 +797,7 @@ JSON_TEMPLATE = r"""
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
 <label>Expiry Date</label><input type="date" name="expires"><label>Customer Device ID (optional)</label><input name="device_id">
 <label>Device Name (optional)</label><input name="device_name">
+<label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
@@ -884,14 +890,16 @@ def account_detail(account_id):
         "stored_status": account.get("status") or "Active",
         "devices": devices,
         "device_limit": int(account.get("account_limit") or 1),
+        "custom_message": account.get("custom_message") or "",
     }
     content = render_content(r"""
 <h1>{{ a.name }}</h1><p class="muted">Account #{{ a.id }} · {{ a.method }}</p>
 <div class="grid"><div class="card"><div class="stat-label">Status</div><div class="stat">{{ a.status }}</div></div><div class="card"><div class="stat-label">Data Used</div><div class="stat">{{ a.used }}</div></div><div class="card"><div class="stat-label">Data Limit</div><div class="stat">{{ a.quota }}</div></div></div>
 <div class="card"><h2>Trial Code</h2><p class="code-text" style="font-size:21px">{{ a.trial_code }}</p><button type="button" data-copy="{{ a.trial_code }}" onclick="copyText(this.dataset.copy,this)">COPY TRIAL CODE</button></div>
 <div class="card"><h2>Account Information</h2><p><b>Visible Name:</b> {{ a.name }}</p><p><b>Creation Method:</b> {{ a.method }}</p><p><b>Protocol:</b> {{ a.protocol }}</p><p><b>Customer Device ID:</b> {{ a.device_id }}</p><p><b>Device Name:</b> {{ a.device_name }}</p><p><b>Activated:</b> {{ a.activated }}</p><p><b>Created:</b> {{ a.created }}</p></div>
+<div class="card"><h2>Custom Message to Customer</h2><form method="post" action="{{ url_for('update_account_message', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer">{{ a.custom_message }}</textarea><button>SAVE CUSTOMER MESSAGE</button></form></div>
 <div class="card"><h2>Account Limits</h2><p><b>Expiry:</b> {{ a.expires }}</p><p><b>Data Limit:</b> {{ a.quota }}</p><p><b>Data Used:</b> {{ a.used }}</p><p><b>IP Limit:</b> {{ a.ip_limit }}</p><p><b>Registered Devices:</b> {{ a.devices|length }} / {{ a.device_limit }}</p></div>
-<div class="card"><h2>Registered Devices</h2><div class="table-wrap"><table><thead><tr><th>Device ID</th><th>Device Name</th><th>Last Seen</th><th>Action</th></tr></thead><tbody>{% for d in a.devices %}<tr><td>{{ d.device_id }}</td><td>{{ d.device_name or '-' }}</td><td>{{ d.last_seen or '-' }}</td><td><form method="post" action="{{ url_for('remove_account_device', account_id=a.id, device_id=d.device_id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">REMOVE</button></form></td></tr>{% else %}<tr><td colspan="4">No devices registered yet.</td></tr>{% endfor %}</tbody></table></div></div>
+<div class="card"><h2>Registered Devices</h2><div class="table-wrap"><table><thead><tr><th>Device ID</th><th>Device Name</th><th>Last Seen</th><th>Action</th></tr></thead><tbody>{% for d in a.devices %}<tr><td>{{ d.device_id }}</td><td>{{ d.device_name or d.name or '-' }}</td><td>{{ d.last_seen or '-' }}</td><td><form method="post" action="{{ url_for('remove_account_device', account_id=a.id, device_id=d.device_id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">REMOVE</button></form></td></tr>{% else %}<tr><td colspan="4">No devices registered yet.</td></tr>{% endfor %}</tbody></table></div></div>
 <div class="card"><h2>VPN Configuration</h2><p><b>Server:</b> {{ a.server }}</p><p><b>Port:</b> {{ a.port }}</p><p><b>Transport:</b> {{ a.transport }}</p><p><b>Security:</b> {{ a.security }}</p><p><b>SNI:</b> {{ a.sni }}</p><p><b>Proxy:</b> {{ a.proxy_address }}</p><p><b>Payload:</b> {{ a.payload }}</p></div>
 <div class="card"><h2>Add More Data</h2><p class="muted">Added data increases the assigned quota. An unlimited account becomes limited when data is added.</p>
 <form method="post" action="{{ url_for('add_account_quota', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Additional Data</label><input type="number" name="amount" min="0.000001" step="any" required><label>Unit</label><select name="unit"><option>B</option><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select><button>ADD DATA</button></form></div>
@@ -910,6 +918,24 @@ def account_detail(account_id):
 
 def account_redirect(account_id):
     return redirect(url_for("account_detail", account_id=account_id))
+
+
+@app.route("/accounts/<int:account_id>/message", methods=["POST"])
+@login_required
+def update_account_message(account_id):
+    if not check_csrf():
+        flash("Invalid request.", "error")
+        return account_redirect(account_id)
+    if not get_account(account_id):
+        abort(404)
+    message = str(request.form.get("custom_message", "")).strip()
+    if len(message) > 4000:
+        flash("Customer message must be 4,000 characters or fewer.", "error")
+        return account_redirect(account_id)
+    with database() as connection:
+        execute(connection, "UPDATE accounts SET custom_message = ? WHERE id = ?", (message, account_id))
+    flash("Customer message saved.", "success")
+    return account_redirect(account_id)
 
 
 @app.route("/accounts/<int:account_id>/renew", methods=["POST"])
@@ -1259,6 +1285,7 @@ def client_trial_activate():
         "account_name": account.get("visible_name") or "",
         "protocol": account.get("protocol") or "",
         "expires": account.get("expires"),
+        "custom_message": account.get("custom_message") or "",
         "quota_bytes": int(account.get("quota_bytes") or 0),
         "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
     })
@@ -1305,6 +1332,7 @@ def client_config():
         "trial_code": account.get("trial_code") or "",
         "protocol": account["protocol"], "config": config,
         "expires": account.get("expires"),
+        "custom_message": account.get("custom_message") or "",
         "quota_bytes": int(account.get("quota_bytes") or 0),
         "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
     })
@@ -1326,6 +1354,7 @@ def client_status():
         "success": True, "status": account_status(account),
         "account_name": account.get("visible_name") or "",
         "protocol": account["protocol"], "expires": account.get("expires"),
+        "custom_message": account.get("custom_message") or "",
         "quota_bytes": int(account.get("quota_bytes") or 0),
         "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
     })
