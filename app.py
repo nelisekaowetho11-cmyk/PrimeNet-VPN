@@ -675,16 +675,49 @@ def login():
             return redirect(url_for("login"))
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        with database() as connection:
-            row = get_admin_by_username(connection, username)
+        # database.get_admin_by_username manages its own connection.
+        # Do not pass a connection argument; its signature is (username).
+        row = get_admin_by_username(username)
         admin = as_dict(row)
-        if admin and admin.get("is_active") and verify_password(password, admin.get("password_hash")):
+
+        # Older PrimeNet PostgreSQL databases may store the password hash in
+        # `password`, while newer schemas use `password_hash`. Check either
+        # hash column without ever accepting a plain-text password.
+        stored_hashes = []
+        if admin:
+            for field in ("password_hash", "password"):
+                value = admin.get(field)
+                if value and value not in stored_hashes:
+                    stored_hashes.append(value)
+
+        password_ok = False
+        if admin and password:
+            for stored_hash in stored_hashes:
+                try:
+                    if verify_password(password, stored_hash):
+                        password_ok = True
+                        break
+                except (TypeError, ValueError):
+                    continue
+
+        active_value = admin.get("is_active", 1) if admin else 0
+        is_active = str(active_value).strip().lower() not in ("0", "false", "no", "off", "")
+
+        if admin and is_active and password_ok:
             session.clear()
             session.permanent = True
             session["admin_id"] = admin["id"]
             session["session_version"] = int(admin.get("session_version") or 0)
             csrf_token()
             return redirect(url_for("dashboard"))
+
+        # Log diagnostic facts only; never log submitted passwords or hashes.
+        app.logger.warning(
+            "Admin login rejected: username_found=%s active=%s hash_fields=%s",
+            bool(admin), is_active if admin else False,
+            [field for field in ("password_hash", "password")
+             if admin and admin.get(field)]
+        )
         flash("Incorrect username or password.", "error")
     messages = session.pop("_flashes", [])
     content = render_template_string(LOGIN_TEMPLATE, csrf=csrf_token(), messages=messages)
