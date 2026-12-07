@@ -559,55 +559,26 @@ def init_db():
         _migrate_legacy_devices(conn)
 
         columns = _columns(conn, "client_devices")
-
         if "name" in columns:
-            execute(
-                conn,
-                """
-                UPDATE client_devices
-                SET name = 'Android device'
-                WHERE name IS NULL OR name = ''
-                """,
-            )
+            execute(conn, "UPDATE client_devices SET name = 'Android device' WHERE name IS NULL OR name = ''")
 
         username = os.getenv("ADMIN_USER", "admin").strip() or "admin"
         password = os.getenv("ADMIN_PASS", "").strip()
+        owner = execute(conn, "SELECT * FROM admins WHERE LOWER(username) = LOWER(?) LIMIT 1", (username,)).fetchone()
 
-        owner = execute(
-            conn,
-            "SELECT * FROM admins WHERE username = ? LIMIT 1",
-            (username,),
-        ).fetchone()
-
-        if owner is None and password:
-            hashed = hash_password(password)
-
-            execute(
-                conn,
-                """
-                INSERT INTO admins
-                (
-                    username, password, password_hash, role,
-                    is_active, session_version, avatar_id, created
-                )
-                VALUES (?, ?, ?, 'owner', 1, 1, '5', ?)
-                """,
-                (username, hashed, hashed, utc_now()),
-            )
-
-        elif owner is not None:
-            execute(
-                conn,
-                """
-                UPDATE admins
-                SET role = 'owner',
-                    is_active = 1,
-                    avatar_id = '5'
-                WHERE id = ?
-                """,
-                (owner["id"],),
-            )
-
+        if owner is None:
+            if password:
+                hashed = hash_password(password)
+                execute(conn, """INSERT INTO admins (username, password, password_hash, role, is_active, session_version, avatar_id, created) VALUES (?, ?, ?, 'owner', 1, 1, '5', ?)""", (username, hashed, hashed, utc_now()))
+        else:
+            stored_hash = owner["password_hash"] or ""
+            legacy_hash = owner["password"] or ""
+            password_is_current = (verify_password(password, stored_hash) or verify_password(password, legacy_hash)) if password else True
+            if password and not password_is_current:
+                hashed = hash_password(password)
+                execute(conn, """UPDATE admins SET password = ?, password_hash = ?, role = 'owner', is_active = 1, avatar_id = '5', session_version = COALESCE(session_version, 0) + 1 WHERE id = ?""", (hashed, hashed, owner["id"]))
+            else:
+                execute(conn, "UPDATE admins SET role = 'owner', is_active = 1, avatar_id = '5' WHERE id = ?", (owner["id"],))
 
 def get_admin_by_username(username):
     with database() as conn:
