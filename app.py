@@ -112,6 +112,13 @@ def ensure_app_columns():
             if column not in existing:
                 execute(connection, f"ALTER TABLE accounts ADD COLUMN {column} {definition}")
 
+        # Existing Render PostgreSQL databases may have been created by an older
+        # schema where accounts.expires was NOT NULL. The current panel supports
+        # accounts with no expiry, so allow NULL without deleting or rebuilding
+        # the table or changing any existing customer rows.
+        if getattr(db_module, "USE_POSTGRES", False):
+            execute(connection, "ALTER TABLE accounts ALTER COLUMN expires DROP NOT NULL")
+
         admin_columns = table_columns(connection, "admins")
         if "avatar_id" not in admin_columns:
             execute(connection, "ALTER TABLE admins ADD COLUMN avatar_id TEXT DEFAULT '1'")
@@ -283,8 +290,12 @@ def account_status(account):
 
 def get_accounts():
     admin = current_admin()
+    if not admin:
+        return []
     with database() as connection:
-        if admin and admin.get("role") != "owner":
+        if admin.get("role") != "owner":
+            # Administrators see only accounts assigned to their own admin ID.
+            # Owner-created accounts and other administrators' accounts are excluded.
             rows = execute(connection, "SELECT * FROM accounts WHERE owner_admin_id = ? ORDER BY id DESC", (admin["id"],)).fetchall()
         else:
             rows = execute(connection, "SELECT * FROM accounts ORDER BY id DESC").fetchall()
@@ -293,8 +304,10 @@ def get_accounts():
 
 def get_account(account_id):
     admin = current_admin()
+    if not admin:
+        return None
     with database() as connection:
-        if admin and admin.get("role") != "owner":
+        if admin.get("role") != "owner":
             row = execute(connection, "SELECT * FROM accounts WHERE id = ? AND owner_admin_id = ? LIMIT 1", (account_id, admin["id"])).fetchone()
         else:
             row = execute(connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1", (account_id,)).fetchone()
@@ -483,7 +496,10 @@ def save_account(method):
         flash("Invalid request. Please try again.", "error")
         return redirect(request.path)
     try:
-        device_id = normalize_device_id(request.form.get("device_id", ""))
+        raw_device_id = str(request.form.get("device_id", "")).strip()
+        # Blank means unbound at creation; the first customer activation may
+        # register the device later. Do not pass an empty value to validators.
+        device_id = normalize_device_id(raw_device_id) if raw_device_id else None
         custom_message = str(request.form.get("custom_message", "")).strip()
         if len(custom_message) > 4000:
             raise ValueError("Customer message must be 4,000 characters or fewer.")
@@ -497,7 +513,7 @@ def save_account(method):
         if ip_limit < 0:
             raise ValueError("IP limit cannot be negative.")
         if not 1 <= account_limit <= 100:
-            raise ValueError("Device limit must be between 1 and 100.")
+            raise ValueError("Trial code import limit must be between 1 and 100 unique devices.")
 
         if method == "Clipboard":
             link = request.form.get("config_link", "").strip()
@@ -781,7 +797,7 @@ CLIPBOARD_TEMPLATE = r"""
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <p class="muted small">A quota of 0 means unlimited. An empty expiry date means no expiry.</p><button>ACTIVATE ACCOUNT</button></form></div>
 """
 
@@ -812,7 +828,7 @@ MANUAL_TEMPLATE = r"""
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <button>ACTIVATE ACCOUNT</button></form></div>
 <script>function chooseProtocol(v){document.getElementById('protocol').value=v;document.getElementById('vlessButton').classList.toggle('selected',v==='VLESS');document.getElementById('trojanButton').classList.toggle('selected',v==='TROJAN')}</script>
 """
@@ -836,7 +852,7 @@ JSON_TEMPLATE = r"""
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
-<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Registered Devices</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
+<div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <p class="muted small">Supports normalized protocol JSON and Xray/V2Ray outbounds for VLESS, VMess, Trojan and Shadowsocks.</p><button>ACTIVATE ACCOUNT</button></form></div>
 """
 
@@ -914,6 +930,7 @@ def accounts_page():
             "active_devices": active_count,
             "registered": len(devices),
             "device_limit": int(account.get("account_limit") or 1),
+        "trial_import_limit": int(account.get("account_limit") or 1),
             "expires": expires,
             "trial_code": account.get("trial_code") or "",
             "custom_message": account.get("custom_message") or "",
@@ -972,13 +989,14 @@ def account_detail(account_id):
         "stored_status": account.get("status") or "Active",
         "devices": devices,
         "device_limit": int(account.get("account_limit") or 1),
+        "trial_import_limit": int(account.get("account_limit") or 1),
         "custom_message": account.get("custom_message") or "",
     }
     content = render_content(r"""
 <h1>{{ a.name }}</h1><p class="muted">Account #{{ a.id }} · {{ a.method }}</p>
 <div class="grid"><div class="card"><div class="stat-label">Status</div><div class="stat">{{ a.status }}</div></div><div class="card"><div class="stat-label">Data Used</div><div class="stat">{{ a.used }}</div></div><div class="card"><div class="stat-label">Data Limit</div><div class="stat">{{ a.quota }}</div></div></div>
 <div class="card"><h2>Trial Code</h2><p class="code-text" style="font-size:21px">{{ a.trial_code }}</p><button type="button" data-copy="{{ a.trial_code }}" onclick="copyText(this.dataset.copy,this)">COPY TRIAL CODE</button></div>
-<div class="card"><h2>Account Information</h2><p><b>Visible Name:</b> {{ a.name }}</p><p><b>Creation Method:</b> {{ a.method }}</p><p><b>Protocol:</b> {{ a.protocol }}</p><p><b>Customer Device ID:</b> {{ a.device_id }}</p><p><b>Device Name:</b> {{ a.device_name }}</p><p><b>Activated:</b> {{ a.activated }}</p><p><b>Created:</b> {{ a.created }}</p></div>
+<div class="card"><h2>Account Information</h2><p><b>Visible Name:</b> {{ a.name }}</p><p><b>Creation Method:</b> {{ a.method }}</p><p><b>Protocol:</b> {{ a.protocol }}</p><p><b>Trial Code Import Limit:</b> {{ a.trial_import_limit }} unique devices</p><p><b>Customer Device ID:</b> {{ a.device_id }}</p><p><b>Device Name:</b> {{ a.device_name }}</p><p><b>Activated:</b> {{ a.activated }}</p><p><b>Created:</b> {{ a.created }}</p></div>
 <div class="card"><h2>Custom Message to Customer</h2><form method="post" action="{{ url_for('update_account_message', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer">{{ a.custom_message }}</textarea><button>SAVE CUSTOMER MESSAGE</button></form></div>
 <div class="card"><h2>Account Limits</h2><p><b>Expiry:</b> {{ a.expires }}</p><p><b>Data Limit:</b> {{ a.quota }}</p><p><b>Data Used:</b> {{ a.used }}</p><p><b>IP Limit:</b> {{ a.ip_limit }}</p><p><b>Registered Devices:</b> {{ a.devices|length }} / {{ a.device_limit }}</p></div>
 <div class="card"><h2>Registered Devices</h2><div class="table-wrap"><table><thead><tr><th>Device ID</th><th>Device Name</th><th>Last Seen</th><th>Action</th></tr></thead><tbody>{% for d in a.devices %}<tr><td>{{ d.device_id }}</td><td>{{ d.device_name or d.name or '-' }}</td><td>{{ d.last_seen or '-' }}</td><td><form method="post" action="{{ url_for('remove_account_device', account_id=a.id, device_id=d.device_id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">REMOVE</button></form></td></tr>{% else %}<tr><td colspan="4">No devices registered yet.</td></tr>{% endfor %}</tbody></table></div></div>
