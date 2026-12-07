@@ -622,7 +622,9 @@ main{padding:25px;max-width:1450px;margin:0 auto;min-width:0}h1{font-size:25px;m
 .protocol-picker{display:flex;gap:10px;margin:12px 0 18px}.protocol-picker button{flex:1;background:#203957;border:1px solid var(--border)}.protocol-picker button.selected{background:linear-gradient(110deg,#168cff,#6255e9);border-color:#65bdff}
 .code-text{font-family:monospace;letter-spacing:.3px;color:#7dc5ff}
 .login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.login-card{width:100%;max-width:410px;background:var(--panel);border:1px solid #31547b;border-radius:20px;padding:28px;box-shadow:0 15px 55px #0007}
-.login-logo{height:105px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;margin-bottom:8px;line-height:1}.login-crown{font-size:28px;color:var(--gold);height:30px;text-shadow:0 2px 12px #d3ab4b55}.login-letter{font-size:72px;font-weight:900;color:var(--blue);text-shadow:0 4px 20px #168cff55;line-height:.9}
+.login-logo{height:160px;display:flex;align-items:center;justify-content:center;margin:0 auto 12px;line-height:1}.login-crown-svg{width:148px;height:132px;display:block;filter:drop-shadow(0 8px 16px #d3ab4b66)}
+.account-card{background:var(--panel);border:1px solid var(--border);border-radius:18px;padding:22px;margin:16px 0;box-shadow:0 8px 24px #0003}.account-top{display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap}.account-ident{display:flex;align-items:center;gap:14px;min-width:0}.account-initial{width:66px;height:66px;min-width:66px;border-radius:18px;background:#17345b;border:1px solid #31547b;display:grid;place-items:center;color:var(--blue);font-size:30px;font-weight:800}.account-name{font-size:24px;font-weight:800;overflow-wrap:anywhere}.account-sub{color:var(--muted);margin-top:5px}.account-state{border:1px solid var(--blue);color:var(--blue);padding:9px 18px;border-radius:30px;font-weight:700}.account-state.red{border-color:#ff7885;color:#ff9aa4}.account-usage{margin:28px 0 20px}.usage-head,.usage-foot{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}.usage-main{font-size:34px;font-weight:850}.usage-track{height:13px;background:#263e5d;border-radius:20px;overflow:hidden;margin:16px 0 12px}.usage-fill{height:100%;background:var(--blue);border-radius:20px}.usage-foot{color:var(--muted)}.account-metrics{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--border);border-radius:15px;overflow:hidden;margin:20px 0}.account-metric{padding:20px;display:flex;gap:14px;align-items:center;min-width:0}.account-metric+ .account-metric{border-left:1px solid var(--border)}.metric-number{font-size:40px;font-weight:850;color:var(--blue)}.metric-caption{font-size:13px;color:var(--muted)}.account-expiry{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 0 18px}.account-details{border-top:1px solid var(--border);padding:18px 0;color:var(--muted)}.account-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:18px}.account-actions form{margin:0}.account-actions button,.account-actions a{width:100%;min-height:54px;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;border:1px solid var(--blue);border-radius:14px;background:transparent;color:var(--text);font-weight:700;text-decoration:none}.account-actions .danger{border-color:#ff7885;color:#ff9aa4}.account-actions .secondary{border-color:#8fa5c2}.account-message-preview{margin-top:12px;padding:12px;border-radius:10px;background:#142e4e;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:620px){.account-card{padding:16px}.account-name{font-size:21px}.usage-main{font-size:28px}.account-metric{padding:13px;gap:8px}.metric-number{font-size:30px}.account-actions{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){main{padding:16px}.header{padding:0 12px}.brand{font-size:13px}.header-right .user-label{display:none}.form-grid{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stat{font-size:21px}.flash-area{padding:0 16px}.ring-grid{grid-template-columns:1fr}}
 @media(max-width:390px){.grid{grid-template-columns:1fr}}
 </style></head><body>
@@ -653,7 +655,7 @@ document.addEventListener('click',function(e){let menu=document.getElementById('
 """
 
 LOGIN_TEMPLATE = r"""
-<div class="login-page"><div class="login-card"><div class="login-logo"><span class="login-crown">♛</span><span class="login-letter">P</span></div>
+<div class="login-page"><div class="login-card"><div class="login-logo" aria-label="PrimeNet gold crown"><svg class="login-crown-svg" viewBox="0 0 180 150" role="img" aria-label="Gold crown" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="crownGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0a6"/><stop offset=".28" stop-color="#f4d36b"/><stop offset=".58" stop-color="#c58b24"/><stop offset=".82" stop-color="#ffe28a"/><stop offset="1" stop-color="#9d6515"/></linearGradient><linearGradient id="crownSide" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff1ad"/><stop offset="1" stop-color="#a96e16"/></linearGradient></defs><path d="M20 48 L55 76 L88 22 L122 76 L160 45 L146 112 L34 112 Z" fill="url(#crownGold)" stroke="#ffe9a0" stroke-width="4" stroke-linejoin="round"/><path d="M34 112 H146 L139 132 H41 Z" fill="url(#crownSide)" stroke="#8b5b16" stroke-width="3"/><path d="M20 48 L34 112 M55 76 L61 112 M88 22 L90 112 M122 76 L119 112 M160 45 L146 112" fill="none" stroke="#fff0b3" stroke-width="3" opacity=".8"/><circle cx="20" cy="46" r="8" fill="#ffe79a" stroke="#a96e16" stroke-width="3"/><circle cx="88" cy="20" r="9" fill="#fff0b3" stroke="#a96e16" stroke-width="3"/><circle cx="160" cy="43" r="8" fill="#ffe79a" stroke="#a96e16" stroke-width="3"/><path d="M46 122 H134" stroke="#fff0b3" stroke-width="3" opacity=".8"/></svg></div>
 <h1 style="text-align:center">PRIME NET</h1><p class="muted" style="text-align:center">ADMIN CONTROL PANEL</p>
 {% for category,message in messages %}<div class="notice {{ 'error' if category == 'error' else 'success' }}">{{ message }}</div>{% endfor %}
 <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Username</label><input name="username" required autocomplete="username">
@@ -861,31 +863,77 @@ def create_account():
 @login_required
 def accounts_page():
     rows = []
+    now = datetime.now()
     for account in get_accounts():
         status = account_status(account)
         quota = int(account.get("quota_bytes") or 0)
         used = int(account.get("traffic_used_bytes") or 0)
+        percent = min(100.0, (used / quota * 100.0)) if quota > 0 else 0.0
+        with database() as connection:
+            device_rows = execute(
+                connection,
+                """SELECT d.device_id, d.device_name, d.name,
+                          COALESCE((SELECT MAX(s.last_seen) FROM client_sessions s
+                                    WHERE s.account_id = d.account_id AND s.device_id = d.device_id),
+                                   d.last_seen) AS last_seen
+                   FROM client_devices d WHERE d.account_id = ?""",
+                (account["id"],)
+            ).fetchall()
+        devices = [as_dict(d) for d in device_rows]
+        active_count = 0
+        for device in devices:
+            raw_seen = device.get("last_seen")
+            if not raw_seen:
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(raw_seen).replace("Z", "+00:00"))
+                if stamp.tzinfo:
+                    from datetime import timezone
+                    stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+                    current = datetime.utcnow()
+                else:
+                    current = now
+                if 0 <= (current - stamp).total_seconds() <= 30:
+                    active_count += 1
+            except (TypeError, ValueError):
+                pass
+        expires = account.get("expires") or "Never"
+        network = account.get("network") or account.get("carrier") or account.get("operator") or ""
+        account_type = account.get("account_type") or ("TRIAL" if account.get("trial_code") else "ACCOUNT")
         rows.append({
             "id": account["id"],
             "name": account.get("visible_name") or ("Account #" + str(account["id"])),
-            "method": account.get("creation_method") or "Clipboard",
-            "protocol": account.get("protocol") or "-",
+            "initial": (account.get("visible_name") or "A")[:1].upper(),
+            "type_network": account_type.upper() + (" · " + str(network).upper() if network else ""),
+            "status": status,
+            "badge": "" if status == "Active" else "red",
             "quota": format_bytes(quota) if quota else "Unlimited",
-            "used": format_bytes(used), "status": status,
-            "badge": "green" if status == "Active" else "red",
+            "used": format_bytes(used),
+            "remaining": format_bytes(max(0, quota-used)) if quota else "Unlimited",
+            "percent": round(percent, 1),
+            "active_devices": active_count,
+            "registered": len(devices),
+            "device_limit": int(account.get("account_limit") or 1),
+            "expires": expires,
             "trial_code": account.get("trial_code") or "",
+            "custom_message": account.get("custom_message") or "",
+            "method": account.get("creation_method") or "Clipboard",
         })
     content = render_content(r"""
-<h1>Accounts</h1><p class="muted">All customer accounts created in PRIME NET ADMIN.</p>
-<div class="card"><div class="actions"><a class="button" href="{{ url_for('create_clipboard') }}">＋ Clipboard</a><a class="button secondary" href="{{ url_for('create_manual') }}">＋ Manually</a><a class="button secondary" href="{{ url_for('create_json') }}">＋ Format JSON</a></div>
-<div class="table-wrap"><table><thead><tr><th>Visible Name</th><th>Method</th><th>Protocol</th><th>Data Limit</th><th>Data Used</th><th>Trial Code</th><th>Status</th><th>Manage</th></tr></thead><tbody>
-{% for item in accounts %}<tr><td>{{ item.name }}</td><td>{{ item.method }}</td><td>{{ item.protocol }}</td><td>{{ item.quota }}</td><td>{{ item.used }}</td>
-<td><span class="code-text">{{ item.trial_code }}</span> <button type="button" data-copy="{{ item.trial_code }}" onclick="copyText(this.dataset.copy,this)">COPY</button></td>
-<td><span class="badge {{ item.badge }}">{{ item.status }}</span></td><td><a href="{{ url_for('account_detail', account_id=item.id) }}">Manage</a></td></tr>
-{% else %}<tr><td colspan="8">No accounts have been created yet.</td></tr>{% endfor %}</tbody></table></div></div>
-""", accounts=rows)
+<h1>Accounts</h1><p class="muted">Customer accounts, data usage, device activity and account controls.</p>
+<div class="card"><div class="actions"><a class="button" href="{{ url_for('create_clipboard') }}">＋ Clipboard</a><a class="button secondary" href="{{ url_for('create_manual') }}">＋ Manually</a><a class="button secondary" href="{{ url_for('create_json') }}">＋ Format JSON</a></div></div>
+{% for item in accounts %}
+<section class="account-card">
+ <div class="account-top"><div class="account-ident"><div class="account-initial">{{ item.initial }}</div><div><div class="account-name">{{ item.name }}</div><div class="account-sub">{{ item.type_network }}</div></div></div><span class="account-state {{ item.badge }}">{{ item.status }}</span></div>
+ <div class="account-usage"><div class="usage-head"><div><span class="usage-main">{{ item.used }}</span> <span class="muted">used</span></div><span class="muted">of {{ item.quota }}</span></div><div class="usage-track"><div class="usage-fill" style="width:{{ item.percent }}%"></div></div><div class="usage-foot"><span>{{ item.remaining }} remaining</span><span>{{ item.percent|round|int }}% used</span></div></div>
+ <div class="account-metrics"><div class="account-metric"><div class="metric-number">{{ item.active_devices }}</div><div><strong>RECENTLY ACTIVE</strong><div class="metric-caption">heartbeat within 30s</div></div></div><div class="account-metric"><div class="metric-number" style="color:var(--text)">{{ item.registered }}</div><div><strong>REGISTERED</strong><div class="metric-caption">/ {{ item.device_limit }} on this code</div></div></div></div>
+ <div class="account-expiry"><span class="muted">Expiry</span><strong>{{ item.expires }}</strong></div>
+ <details class="account-details"><summary>Account details</summary><p><b>Trial code:</b> <span class="code-text">{{ item.trial_code or '—' }}</span> {% if item.trial_code %}<button type="button" data-copy="{{ item.trial_code }}" onclick="copyText(this.dataset.copy,this)">COPY</button>{% endif %}</p><p><b>Creation method:</b> {{ item.method }}</p><p><b>Data limit:</b> {{ item.quota }}</p><p><b>Data used:</b> {{ item.used }}</p>{% if item.custom_message %}<div class="account-message-preview"><b>Customer message</b><br>{{ item.custom_message }}</div>{% endif %}</details>
+ <div class="account-actions"><a href="{{ url_for('account_detail', account_id=item.id) }}">Edit / Renew</a><form method="post" action="{{ url_for('pause_account', account_id=item.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Pause</button></form><form method="post" action="{{ url_for('suspend_account', account_id=item.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">Suspend</button></form><form method="post" action="{{ url_for('delete_account', account_id=item.id) }}" onsubmit="return confirm('Delete this account permanently? This cannot be undone.');"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">Delete</button></form></div>
+</section>
+{% else %}<div class="card">No accounts have been created yet.</div>{% endfor %}
+""", accounts=rows, csrf=csrf_token())
     return page("Accounts", content, "accounts")
-
 
 @app.route("/accounts/<int:account_id>")
 @login_required
@@ -1046,6 +1094,53 @@ def add_account_quota(account_id):
     except Exception as exc:
         flash(str(exc), "error")
     return account_redirect(account_id)
+
+
+@app.route("/accounts/<int:account_id>/pause", methods=["POST"])
+@login_required
+def pause_account(account_id):
+    if not check_csrf():
+        flash("Invalid request.", "error")
+        return redirect(url_for("accounts_page"))
+    if not get_account(account_id):
+        abort(404)
+    with database() as connection:
+        execute(connection, "UPDATE accounts SET status = 'Paused', dead_reason = 'Paused by administrator' WHERE id = ?", (account_id,))
+        execute(connection, "DELETE FROM client_sessions WHERE account_id = ?", (account_id,))
+    flash("Account paused. Existing client sessions were revoked.", "success")
+    return redirect(url_for("accounts_page"))
+
+
+@app.route("/accounts/<int:account_id>/suspend", methods=["POST"])
+@login_required
+def suspend_account(account_id):
+    if not check_csrf():
+        flash("Invalid request.", "error")
+        return redirect(url_for("accounts_page"))
+    if not get_account(account_id):
+        abort(404)
+    with database() as connection:
+        execute(connection, "UPDATE accounts SET status = 'Suspended', dead_reason = 'Suspended by administrator' WHERE id = ?", (account_id,))
+        execute(connection, "DELETE FROM client_sessions WHERE account_id = ?", (account_id,))
+    flash("Account suspended. Existing client sessions were revoked.", "success")
+    return redirect(url_for("accounts_page"))
+
+
+@app.route("/accounts/<int:account_id>/delete", methods=["POST"])
+@login_required
+def delete_account(account_id):
+    if not check_csrf():
+        flash("Invalid request.", "error")
+        return redirect(url_for("accounts_page"))
+    if not get_account(account_id):
+        abort(404)
+    with database() as connection:
+        # Remove only rows belonging to this account; never touch other customers.
+        for table in ("traffic_usage_events", "traffic_usage_snapshots", "client_sessions", "client_devices"):
+            execute(connection, f"DELETE FROM {table} WHERE account_id = ?", (account_id,))
+        execute(connection, "DELETE FROM accounts WHERE id = ?", (account_id,))
+    flash("Account deleted.", "success")
+    return redirect(url_for("accounts_page"))
 
 
 @app.route("/accounts/<int:account_id>/toggle", methods=["POST"])
