@@ -1,3 +1,4 @@
+
 import os
 import re
 import hmac
@@ -23,17 +24,28 @@ def normalize_device_id(value):
 
 def connect():
     if USE_POSTGRES:
+        if not DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is required for PostgreSQL.")
+
         try:
             import psycopg
             from psycopg.rows import dict_row
-            return psycopg.connect(DATABASE_URL, row_factory=dict_row)
-        except ImportError:
-            import psycopg2
-            from psycopg2.extras import RealDictConnection
-            return psycopg2.connect(
+        except ImportError as exc:
+            raise RuntimeError(
+                "Psycopg 3 is missing. Install psycopg[binary]."
+            ) from exc
+
+        try:
+            return psycopg.connect(
                 DATABASE_URL,
-                connection_factory=RealDictConnection,
+                row_factory=dict_row,
+                connect_timeout=15,
             )
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not connect to the configured PostgreSQL database. "
+                "Check DATABASE_URL in the Render environment settings."
+            ) from exc
 
     conn = sqlite3.connect(DATABASE_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -104,6 +116,7 @@ def verify_password(password, stored_hash):
 
     try:
         algorithm, salt, expected = str(stored_hash).split("$", 2)
+
         if algorithm != "pbkdf2_sha256":
             return False
 
@@ -137,12 +150,14 @@ def _columns(conn, table):
 
     return {
         row["name"]
-        for row in execute(conn, f"PRAGMA table_info({table})").fetchall()
+        for row in execute(
+            conn,
+            f"PRAGMA table_info({table})",
+        ).fetchall()
     }
 
 
 def _required_columns(conn, table):
-    """Return legacy columns that must be supplied during INSERT."""
     if USE_POSTGRES:
         rows = execute(
             conn,
@@ -178,8 +193,14 @@ def _required_columns(conn, table):
     return result
 
 
-def _legacy_device_value(column, data_type, account_id, device_id,
-                         device_name, now):
+def _legacy_device_value(
+    column,
+    data_type,
+    account_id,
+    device_id,
+    device_name,
+    now,
+):
     name = column.lower()
 
     if name in ("account_id", "user_id"):
@@ -197,17 +218,22 @@ def _legacy_device_value(column, data_type, account_id, device_id,
     if name in ("ip", "ip_address", "address"):
         return ""
 
-    if name in ("created", "created_at", "registered_at",
-                "last_seen", "updated_at"):
+    if name in (
+        "created",
+        "created_at",
+        "registered_at",
+        "last_seen",
+        "updated_at",
+    ):
         return now
 
     if name in ("is_active", "active", "enabled"):
         return 1
 
-    if name in ("status",):
+    if name == "status":
         return "active"
 
-    if name in ("id",):
+    if name == "id":
         return None
 
     if data_type and any(
@@ -239,6 +265,7 @@ def _create_tables(conn):
         if USE_POSTGRES
         else "INTEGER PRIMARY KEY AUTOINCREMENT"
     )
+
     big_type = "BIGINT" if USE_POSTGRES else "INTEGER"
 
     statements = [
@@ -423,18 +450,35 @@ def _create_indexes(conn):
         )
 
     statements = [
-        "CREATE INDEX IF NOT EXISTS idx_client_devices_device ON client_devices(device_id)",
-        "CREATE INDEX IF NOT EXISTS idx_client_sessions_account ON client_sessions(account_id)",
-        "CREATE INDEX IF NOT EXISTS idx_usage_events_account ON traffic_usage_events(account_id)",
-        "CREATE INDEX IF NOT EXISTS idx_traffic_events_created ON traffic_usage_events(created_at)",
+        """
+        CREATE INDEX IF NOT EXISTS idx_client_devices_device
+        ON client_devices(device_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_client_sessions_account
+        ON client_sessions(account_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_usage_events_account
+        ON traffic_usage_events(account_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_traffic_events_created
+        ON traffic_usage_events(created_at)
+        """,
     ]
 
     for statement in statements:
         execute(conn, statement)
 
 
-def _insert_legacy_device(conn, account_id, device_id, device_name,
-                          created_at=None):
+def _insert_legacy_device(
+    conn,
+    account_id,
+    device_id,
+    device_name,
+    created_at=None,
+):
     columns = _columns(conn, "client_devices")
     required = _required_columns(conn, "client_devices")
     now = utc_now()
@@ -462,15 +506,13 @@ def _insert_legacy_device(conn, account_id, device_id, device_name,
     }
 
     for column, data_type in required.items():
-        if column in ("id",):
+        if column == "id":
             continue
 
         if column in known_values:
             fields.append(column)
             values.append(known_values[column])
-        elif column not in columns:
-            continue
-        else:
+        elif column in columns:
             fields.append(column)
             values.append(
                 _legacy_device_value(
@@ -483,7 +525,6 @@ def _insert_legacy_device(conn, account_id, device_id, device_name,
                 )
             )
 
-    # Add the normal fields if they exist and were not already included.
     for column, value in (
         ("account_id", account_id),
         ("device_id", device_id),
@@ -497,6 +538,9 @@ def _insert_legacy_device(conn, account_id, device_id, device_name,
         if column in columns and column not in fields:
             fields.append(column)
             values.append(value)
+
+    if not fields:
+        raise RuntimeError("No usable columns found in client_devices.")
 
     placeholders = ", ".join(["?"] * len(fields))
 
@@ -559,33 +603,101 @@ def init_db():
         _migrate_legacy_devices(conn)
 
         columns = _columns(conn, "client_devices")
+
         if "name" in columns:
-            execute(conn, "UPDATE client_devices SET name = 'Android device' WHERE name IS NULL OR name = ''")
+            execute(
+                conn,
+                """
+                UPDATE client_devices
+                SET name = 'Android device'
+                WHERE name IS NULL OR name = ''
+                """,
+            )
 
         username = os.getenv("ADMIN_USER", "admin").strip() or "admin"
         password = os.getenv("ADMIN_PASS", "").strip()
-        owner = execute(conn, "SELECT * FROM admins WHERE LOWER(username) = LOWER(?) LIMIT 1", (username,)).fetchone()
+
+        owner = execute(
+            conn,
+            """
+            SELECT *
+            FROM admins
+            WHERE LOWER(username) = LOWER(?)
+            LIMIT 1
+            """,
+            (username,),
+        ).fetchone()
 
         if owner is None:
             if password:
                 hashed = hash_password(password)
-                execute(conn, """INSERT INTO admins (username, password, password_hash, role, is_active, session_version, avatar_id, created) VALUES (?, ?, ?, 'owner', 1, 1, '5', ?)""", (username, hashed, hashed, utc_now()))
+
+                execute(
+                    conn,
+                    """
+                    INSERT INTO admins
+                    (
+                        username,
+                        password,
+                        password_hash,
+                        role,
+                        is_active,
+                        session_version,
+                        avatar_id,
+                        created
+                    )
+                    VALUES (?, ?, ?, 'owner', 1, 1, '5', ?)
+                    """,
+                    (username, hashed, hashed, utc_now()),
+                )
+
         else:
             stored_hash = owner["password_hash"] or ""
             legacy_hash = owner["password"] or ""
-            password_is_current = (verify_password(password, stored_hash) or verify_password(password, legacy_hash)) if password else True
+
+            password_is_current = (
+                verify_password(password, stored_hash)
+                or verify_password(password, legacy_hash)
+            ) if password else True
+
             if password and not password_is_current:
                 hashed = hash_password(password)
-                execute(conn, """UPDATE admins SET password = ?, password_hash = ?, role = 'owner', is_active = 1, avatar_id = '5', session_version = COALESCE(session_version, 0) + 1 WHERE id = ?""", (hashed, hashed, owner["id"]))
+
+                execute(
+                    conn,
+                    """
+                    UPDATE admins
+                    SET password = ?,
+                        password_hash = ?,
+                        role = 'owner',
+                        is_active = 1,
+                        avatar_id = '5',
+                        session_version = COALESCE(session_version, 0) + 1
+                    WHERE id = ?
+                    """,
+                    (hashed, hashed, owner["id"]),
+                )
             else:
-                execute(conn, "UPDATE admins SET role = 'owner', is_active = 1, avatar_id = '5' WHERE id = ?", (owner["id"],))
+                execute(
+                    conn,
+                    """
+                    UPDATE admins
+                    SET role = 'owner',
+                        is_active = 1,
+                        avatar_id = '5'
+                    WHERE id = ?
+                    """,
+                    (owner["id"],),
+                )
+
 
 def get_admin_by_username(username):
     with database() as conn:
         return execute(
             conn,
             """
-            SELECT * FROM admins
+            SELECT *
+            FROM admins
             WHERE LOWER(username) = LOWER(?)
             LIMIT 1
             """,
@@ -617,8 +729,13 @@ def create_admin(username, password, role="admin"):
                 """
                 INSERT INTO admins
                 (
-                    username, password, password_hash, role,
-                    is_active, session_version, created
+                    username,
+                    password,
+                    password_hash,
+                    role,
+                    is_active,
+                    session_version,
+                    created
                 )
                 VALUES (?, ?, ?, ?, 1, 1, ?)
                 RETURNING id
@@ -633,8 +750,13 @@ def create_admin(username, password, role="admin"):
             """
             INSERT INTO admins
             (
-                username, password, password_hash, role,
-                is_active, session_version, created
+                username,
+                password,
+                password_hash,
+                role,
+                is_active,
+                session_version,
+                created
             )
             VALUES (?, ?, ?, ?, 1, 1, ?)
             """,
@@ -724,7 +846,12 @@ def find_account_by_device_id(device_id):
 
         return execute(
             conn,
-            "SELECT * FROM accounts WHERE device_id = ? LIMIT 1",
+            """
+            SELECT *
+            FROM accounts
+            WHERE device_id = ?
+            LIMIT 1
+            """,
             (device_id,),
         ).fetchone()
 
@@ -756,7 +883,8 @@ def register_account_device(account_id, device_id, device_name=None):
         existing = execute(
             conn,
             """
-            SELECT account_id FROM client_devices
+            SELECT account_id
+            FROM client_devices
             WHERE device_id = ?
             LIMIT 1
             """,
@@ -769,7 +897,8 @@ def register_account_device(account_id, device_id, device_name=None):
         legacy = execute(
             conn,
             """
-            SELECT id FROM accounts
+            SELECT id
+            FROM accounts
             WHERE device_id = ? AND id != ?
             LIMIT 1
             """,
@@ -875,12 +1004,17 @@ def release_account_device(account_id, device_id):
 def list_account_devices(account_id):
     with database() as conn:
         columns = _columns(conn, "client_devices")
-        order_column = "created_at" if "created_at" in columns else "device_id"
+        order_column = (
+            "created_at"
+            if "created_at" in columns
+            else "device_id"
+        )
 
         return execute(
             conn,
             f"""
-            SELECT * FROM client_devices
+            SELECT *
+            FROM client_devices
             WHERE account_id = ?
             ORDER BY {order_column}
             """,
@@ -899,10 +1033,22 @@ def create_client_session(account_id, device_id, device_name=None):
             conn,
             """
             INSERT INTO client_sessions
-            (account_id, session_token, device_id, created_at, last_seen)
+            (
+                account_id,
+                session_token,
+                device_id,
+                created_at,
+                last_seen
+            )
             VALUES (?, ?, ?, ?, ?)
             """,
-            (account_id, token, normalize_device_id(device_id), now, now),
+            (
+                account_id,
+                token,
+                normalize_device_id(device_id),
+                now,
+                now,
+            ),
         )
 
     return token
