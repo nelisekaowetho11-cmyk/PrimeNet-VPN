@@ -1,4 +1,4 @@
-PRIMENET PANEL - COMPATIBILITY PATCH
+PrimeNet PANEL - COMPATIBILITY PATCH
 
 Files in this bundle
 --------------------
