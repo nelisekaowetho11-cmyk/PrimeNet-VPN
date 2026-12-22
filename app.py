@@ -1425,9 +1425,36 @@ def client_trial_activate():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 403
 
+    # Issue the client session during activation so the Android app can
+    # immediately call /api/client/session without a second activation step.
+    token = secrets.token_urlsafe(48)
+    try:
+        with database() as connection:
+            execute(
+                connection,
+                """INSERT INTO client_sessions
+                   (account_id, session_token, device_id, created_at, last_seen)
+                   VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                (account["id"], token, device_id)
+            )
+            execute(
+                connection,
+                """UPDATE client_devices
+                   SET device_name = COALESCE(?, device_name),
+                       last_seen = CURRENT_TIMESTAMP
+                   WHERE account_id = ? AND device_id = ?""",
+                (str(data.get("device_name") or "")[:120] or None, account["id"], device_id)
+            )
+    except Exception:
+        app.logger.exception("Could not create client session during trial activation")
+        return jsonify({"success": False, "message": "Activation succeeded, but the client session could not be created. Please try again."}), 500
+
     return jsonify({
         "success": True,
         "message": "Trial code verified for this device.",
+        "token": token,
+        "access_token": token,
+        "session_token": token,
         "status": status,
         "account_name": account.get("visible_name") or "",
         "protocol": account.get("protocol") or "",
@@ -1478,6 +1505,97 @@ def client_config():
         "creation_method": account.get("creation_method") or "",
         "trial_code": account.get("trial_code") or "",
         "protocol": account["protocol"], "config": config,
+        "expires": account.get("expires"),
+        "custom_message": account.get("custom_message") or "",
+        "quota_bytes": int(account.get("quota_bytes") or 0),
+        "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
+    })
+
+
+@app.route("/api/client/session", methods=["GET", "POST"])
+def client_session():
+    """Return the active account and panel-issued VPN configuration for a device session."""
+    data = request.get_json(silent=True) or {}
+    auth_header = str(request.headers.get("Authorization", "")).strip()
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    token = token or str(
+        data.get("session_token") or data.get("token") or
+        request.args.get("session_token") or ""
+    ).strip()
+    raw_device_id = (
+        request.headers.get("X-Device-Id") or
+        data.get("device_id") or
+        request.args.get("device_id") or ""
+    )
+    try:
+        device_id = normalize_device_id(raw_device_id)
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+
+    if not token:
+        return jsonify({"success": False, "message": "Session token is required."}), 401
+    if not device_id:
+        return jsonify({"success": False, "message": "Device ID is required."}), 400
+
+    with database() as connection:
+        saved_row = execute(
+            connection,
+            """SELECT * FROM client_sessions
+               WHERE session_token = ? AND device_id = ? LIMIT 1""",
+            (token, device_id)
+        ).fetchone()
+        if not saved_row:
+            return jsonify({"success": False, "message": "Invalid client session."}), 401
+
+        saved = as_dict(saved_row)
+        account_row = execute(
+            connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1",
+            (saved["account_id"],)
+        ).fetchone()
+        account = as_dict(account_row)
+        if not account:
+            return jsonify({"success": False, "message": "Account was not found."}), 404
+
+        registered = execute(
+            connection,
+            """SELECT id FROM client_devices
+               WHERE account_id = ? AND device_id = ? LIMIT 1""",
+            (account["id"], device_id)
+        ).fetchone()
+        if not registered:
+            return jsonify({"success": False, "message": "Device is no longer registered."}), 403
+
+        status = account_status(account)
+        if status != "Active":
+            return jsonify({"success": False, "message": status, "status": status}), 403
+
+        try:
+            config = json.loads(account.get("config_json") or "{}")
+        except (ValueError, TypeError):
+            app.logger.exception("Invalid stored VPN configuration for account %s", account["id"])
+            return jsonify({"success": False, "message": "Stored VPN configuration is invalid."}), 500
+
+        execute(
+            connection,
+            "UPDATE client_sessions SET last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+            (saved["id"],)
+        )
+        execute(
+            connection,
+            """UPDATE client_devices SET last_seen = CURRENT_TIMESTAMP
+               WHERE account_id = ? AND device_id = ?""",
+            (account["id"], device_id)
+        )
+
+    return jsonify({
+        "success": True,
+        "message": "Session is active.",
+        "status": status,
+        "account_name": account.get("visible_name") or "",
+        "creation_method": account.get("creation_method") or "",
+        "trial_code": account.get("trial_code") or "",
+        "protocol": account.get("protocol") or "",
+        "config": config,
         "expires": account.get("expires"),
         "custom_message": account.get("custom_message") or "",
         "quota_bytes": int(account.get("quota_bytes") or 0),
