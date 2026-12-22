@@ -1,4 +1,3 @@
-import hashlib
 import json
 import secrets
 from datetime import date, datetime, timezone
@@ -15,712 +14,829 @@ def register_client_api(
     decode_config,
     build_outbound=None
 ):
-    """Register the PRIME NET VPN Android client API."""
-
-    api = Blueprint("client_api", __name__)
-
-    # ---------------------------------------------------------
-    # CLIENT TABLES
-    # ---------------------------------------------------------
-
-    with database() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS client_sessions (
-                token_hash TEXT PRIMARY KEY,
-                account_id BIGINT NOT NULL,
-                device_id TEXT NOT NULL,
-                created TEXT NOT NULL,
-                last_seen TEXT NOT NULL
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS client_devices (
-                account_id BIGINT NOT NULL,
-                device_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                ip TEXT NOT NULL,
-                last_seen TEXT NOT NULL,
-                PRIMARY KEY (account_id, device_id)
-            )
-        """)
-
-    # ---------------------------------------------------------
-    # HELPERS
-    # ---------------------------------------------------------
+    bp = Blueprint("client_api", __name__)
 
     def now():
         return datetime.now(timezone.utc).isoformat()
 
     def error(message, status=400, code=None, **extra):
-        data = {"error": message}
-
+        result = {"error": message}
         if code:
-            data["code"] = code
+            result["code"] = code
+        result.update(extra)
+        return jsonify(result), status
 
-        data.update(extra)
-        return jsonify(data), status
+    def normalize_device_id(value):
+        value = str(value or "").strip().upper()
+        value = "".join(
+            character for character in value
+            if character.isalnum() or character == "-"
+        )
+        return value or None
 
     def device_headers():
-        device_id = request.headers.get(
-            "X-Device-Id", ""
-        ).strip()
-
-        if not device_id or len(device_id) > 128:
-            device_id = "device-not-supplied"
-
-        name = request.headers.get(
-            "X-Device-Name", "Unknown device"
-        )[:120]
-
-        platform = request.headers.get(
-            "X-Device-Platform", "unknown"
-        )[:30]
-
-        return (
-            device_id,
-            name,
-            platform,
-            request.remote_addr or ""
+        device_id = normalize_device_id(
+            request.headers.get("X-Device-Id")
         )
 
-    def account_by_id(account_id):
-        with database() as db:
-            return execute(
-                db,
-                "SELECT * FROM accounts WHERE id=?",
-                (account_id,)
-            ).fetchone()
+        return {
+            "device_id": device_id,
+            "name": (
+                request.headers.get("X-Device-Name")
+                or "Android device"
+            ).strip()[:120],
+            "platform": (
+                request.headers.get("X-Device-Platform")
+                or "Android"
+            ).strip()[:80],
+            "ip": request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                  or request.remote_addr
+                  or "unknown"
+        }
 
-    # ---------------------------------------------------------
-    # ACCOUNT EXPIRY AND STATUS
-    # ---------------------------------------------------------
+    def account_by_id(conn, account_id):
+        return execute(
+            conn,
+            "SELECT * FROM accounts WHERE id = ? LIMIT 1",
+            (account_id,)
+        ).fetchone()
 
-    def expire_if_needed(row):
+    def expire_if_needed(conn, row):
         if not row:
-            return row
+            return None
 
-        if str(row["status"]).lower() != "active":
-            return row
+        expires = row["expires"]
 
-        try:
-            expiry = date.fromisoformat(
-                str(row["expires"])[:10]
-            )
-        except Exception:
-            expiry = date.min
+        if expires:
+            try:
+                expiry_date = date.fromisoformat(str(expires)[:10])
 
-        if expiry < date.today():
-            with database() as db:
-                execute(db, """
-                    UPDATE accounts
-                    SET status='Expired',
-                        ended=?,
-                        end_reason='Time ended'
-                    WHERE id=? AND status='Active'
-                """, (now(), row["id"]))
+                if expiry_date < date.today():
+                    execute(
+                        conn,
+                        """
+                        UPDATE accounts
+                        SET status = 'expired'
+                        WHERE id = ?
+                        """,
+                        (row["id"],)
+                    )
 
-                execute(
-                    db,
-                    "DELETE FROM client_sessions WHERE account_id=?",
-                    (row["id"],)
-                )
+                    execute(
+                        conn,
+                        "DELETE FROM client_sessions WHERE account_id = ?",
+                        (row["id"],)
+                    )
 
-            return account_by_id(row["id"])
+                    row = account_by_id(conn, row["id"])
+
+            except (ValueError, TypeError):
+                pass
 
         return row
 
     def account_status(row):
-        row = expire_if_needed(row)
-
         if not row:
-            return False, "Account not found."
+            return "not_found"
 
-        if str(row["status"]).lower() != "active":
-            reason = (
-                "This account has expired."
-                if str(row["status"]).lower() == "expired"
-                else "This account is not active."
-            )
-            return False, reason
+        status = str(row["status"] or "").strip().lower()
 
-        try:
-            expiry = date.fromisoformat(
-                str(row["expires"])[:10]
-            )
-        except Exception:
-            return False, "The account expiry date is invalid."
+        if status not in ("active", "enabled"):
+            return status or "inactive"
 
-        if expiry < date.today():
-            return False, "This account has expired."
+        expires = row["expires"]
 
-        return True, None
+        if expires:
+            try:
+                if date.fromisoformat(str(expires)[:10]) < date.today():
+                    return "expired"
+            except (ValueError, TypeError):
+                pass
 
-    # ---------------------------------------------------------
-    # DEVICE MANAGEMENT
-    # ---------------------------------------------------------
+        quota = int(row["quota_bytes"] or 0)
+        used = int(row["traffic_used_bytes"] or 0)
 
-    def device_list(account_id):
-        with database() as db:
-            rows = execute(db, """
-                SELECT device_id,name,platform,ip,last_seen
-                FROM client_devices
-                WHERE account_id=?
-                ORDER BY last_seen DESC
-            """, (account_id,)).fetchall()
+        if quota > 0 and used >= quota:
+            return "quota_reached"
 
-        return [{
-            "id": r["device_id"],
-            "name": r["name"],
-            "platform": r["platform"],
-            "ip": r["ip"],
-            "last_seen": r["last_seen"]
-        } for r in rows]
+        return "active"
 
-    def check_device_limit(row):
-        device_id, _, _, _ = device_headers()
-        limit = row["account_limit"]
+    def device_list(conn, account_id):
+        rows = execute(
+            conn,
+            """
+            SELECT device_id, name, device_name, created_at, last_seen
+            FROM client_devices
+            WHERE account_id = ?
+            ORDER BY created_at
+            """,
+            (account_id,)
+        ).fetchall()
 
-        if limit is None or int(limit) <= 0:
-            return True
+        result = []
 
-        with database() as db:
-            existing = execute(db, """
-                SELECT device_id
-                FROM client_devices
-                WHERE account_id=? AND device_id=?
-            """, (row["id"], device_id)).fetchone()
+        for row in rows:
+            result.append({
+                "device_id": row["device_id"],
+                "name": row["device_name"] or row["name"] or "Android device",
+                "created_at": row["created_at"],
+                "last_seen": row["last_seen"]
+            })
 
-            count = execute(db, """
-                SELECT COUNT(*) AS total
-                FROM client_devices
-                WHERE account_id=?
-            """, (row["id"],)).fetchone()["total"]
+        return result
 
-        return bool(existing) or int(count) < int(limit)
+    def device_count(conn, account_id):
+        row = execute(
+            conn,
+            """
+            SELECT COUNT(*) AS total
+            FROM client_devices
+            WHERE account_id = ?
+            """,
+            (account_id,)
+        ).fetchone()
 
-    def save_device(account_id):
-        device_id, name, platform, ip = device_headers()
-        stamp = now()
+        return int(row["total"] or 0)
 
-        with database() as db:
-            execute(db, """
+    def register_device(conn, account, device):
+        device_id = normalize_device_id(device.get("device_id"))
+
+        if not device_id:
+            raise ValueError("A valid Device ID is required.")
+
+        account_id = account["id"]
+
+        existing = execute(
+            conn,
+            """
+            SELECT account_id
+            FROM client_devices
+            WHERE device_id = ?
+            LIMIT 1
+            """,
+            (device_id,)
+        ).fetchone()
+
+        if existing and int(existing["account_id"]) != int(account_id):
+            raise ValueError("This Device ID is already registered to another account.")
+
+        legacy = execute(
+            conn,
+            """
+            SELECT id
+            FROM accounts
+            WHERE device_id = ?
+              AND id != ?
+            LIMIT 1
+            """,
+            (device_id, account_id)
+        ).fetchone()
+
+        if legacy:
+            raise ValueError("This Device ID is already registered to another account.")
+
+        registered = execute(
+            conn,
+            """
+            SELECT id
+            FROM client_devices
+            WHERE account_id = ? AND device_id = ?
+            LIMIT 1
+            """,
+            (account_id, device_id)
+        ).fetchone()
+
+        if not registered:
+            count = device_count(conn, account_id)
+            limit = max(1, int(account["account_limit"] or 1))
+
+            if count >= limit:
+                raise ValueError("Device limit reached.")
+
+            timestamp = now()
+            device_name = device.get("name") or "Android device"
+
+            execute(
+                conn,
+                """
                 INSERT INTO client_devices
-                (account_id,device_id,name,platform,ip,last_seen)
-                VALUES (?,?,?,?,?,?)
-                ON CONFLICT(account_id,device_id) DO UPDATE SET
-                    name=excluded.name,
-                    platform=excluded.platform,
-                    ip=excluded.ip,
-                    last_seen=excluded.last_seen
-            """, (
-                account_id,
-                device_id,
-                name,
-                platform,
-                ip,
-                stamp
-            ))
-
-        return device_id
-
-    # ---------------------------------------------------------
-    # ACCOUNT PROFILE
-    # ---------------------------------------------------------
-
-    def profile_data(row):
-        allowed, reason = account_status(row)
-
-        expiry_text = str(row["expires"] or "")[:10]
-
-        try:
-            days_left = (
-                date.fromisoformat(expiry_text) - date.today()
-            ).days
-        except (ValueError, TypeError):
-            days_left = None
-
-        try:
-            quota_bytes = max(
-                0, int(row["quota_bytes"] or 0)
+                (
+                    account_id,
+                    device_id,
+                    name,
+                    device_name,
+                    created_at,
+                    last_seen
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    device_id,
+                    device_name,
+                    device_name,
+                    timestamp,
+                    timestamp
+                )
             )
-        except (ValueError, TypeError):
-            quota_bytes = 0
-
-        try:
-            used_bytes = max(
-                0, int(row["traffic_used_bytes"] or 0)
-            )
-        except (ValueError, TypeError):
-            used_bytes = 0
-
-        unlimited = quota_bytes <= 0
-        bytes_per_gb = 1024 ** 3
-
-        if unlimited:
-            limit_gb = 0.0
-            used_gb = 0.0
-            left_gb = None
-            traffic_pct = 0
         else:
-            limit_gb = quota_bytes / bytes_per_gb
-            used_gb = used_bytes / bytes_per_gb
+            timestamp = now()
+            device_name = device.get("name") or "Android device"
 
-            left_gb = max(
-                0.0,
-                (quota_bytes - used_bytes) / bytes_per_gb
+            execute(
+                conn,
+                """
+                UPDATE client_devices
+                SET name = ?,
+                    device_name = ?,
+                    last_seen = ?
+                WHERE account_id = ? AND device_id = ?
+                """,
+                (
+                    device_name,
+                    device_name,
+                    timestamp,
+                    account_id,
+                    device_id
+                )
             )
 
-            traffic_pct = min(
-                100,
-                round((used_bytes / quota_bytes) * 100)
+        execute(
+            conn,
+            """
+            UPDATE accounts
+            SET device_id = COALESCE(device_id, ?),
+                device_name = COALESCE(?, device_name),
+                device_activated_at = COALESCE(device_activated_at, ?)
+            WHERE id = ?
+            """,
+            (
+                device_id,
+                device.get("name") or "Android device",
+                now(),
+                account_id
             )
+        )
 
-        devices = device_list(row["id"])
-        limit = row["account_limit"]
+    def profile_data(conn, row):
+        quota = int(row["quota_bytes"] or 0)
+        used = int(row["traffic_used_bytes"] or 0)
+        left = max(0, quota - used) if quota > 0 else 0
+
+        unlimited = quota <= 0
+        status = account_status(row)
+
+        expires = row["expires"]
+        days_left = None
+
+        if expires:
+            try:
+                days_left = (
+                    date.fromisoformat(str(expires)[:10]) - date.today()
+                ).days
+            except (ValueError, TypeError):
+                days_left = None
+
+        devices = device_list(conn, row["id"])
 
         return {
-            "id": int(row["id"]),
-            "name": row["username"],
+            "id": row["id"],
+            "name": row["visible_name"] or row["username"],
+            "visible_name": row["visible_name"] or row["username"],
             "username": row["username"],
-            "email": "",
-            "status": str(row["status"]).lower(),
-            "can_connect": allowed,
-
+            "status": status,
+            "can_connect": status == "active",
             "unlimited": unlimited,
-            "traffic_limit_gb": round(limit_gb, 4),
-            "traffic_used_gb": round(used_gb, 4),
+            "traffic_limit_gb": round(quota / (1024 ** 3), 3),
+            "traffic_used_gb": round(used / (1024 ** 3), 3),
             "traffic_left_gb": (
-                None if left_gb is None
-                else round(left_gb, 4)
+                None if unlimited else round(left / (1024 ** 3), 3)
             ),
-            "traffic_pct": traffic_pct,
-
-            "quota_bytes": quota_bytes,
-            "traffic_used_bytes": used_bytes,
-            "traffic_left_bytes": (
-                None if unlimited
-                else max(0, quota_bytes - used_bytes)
+            "traffic_pct": (
+                0 if unlimited else min(100, round(used / quota * 100, 2))
             ),
-
-            "expires": expiry_text,
+            "quota_bytes": quota,
+            "traffic_used_bytes": used,
+            "traffic_left_bytes": None if unlimited else left,
+            "expires": expires,
             "days_left": days_left,
-
-            "ip_limit": int(limit or 0),
+            "ip_limit": int(row["ip_limit"] or 1),
+            "account_limit": int(row["account_limit"] or 1),
             "devices_in_use": len(devices),
             "devices": devices,
-
             "speed_limit_kbps": 0,
-            "note": reason or "",
+            "note": row["custom_message"] or "",
+            "custom_message": row["custom_message"] or "",
             "sub_url": "",
-            "owner": None
+            "owner": row["creator_name"] or ""
         }
 
-    # ---------------------------------------------------------
-    # SERVER CONFIGURATION
-    # ---------------------------------------------------------
-
     def server_data(row):
+        raw_config = row["config_json"]
+
+        if not raw_config:
+            return []
+
         try:
-            saved = json.loads(row["config_json"] or "{}")
+            saved = (
+                json.loads(raw_config)
+                if isinstance(raw_config, str)
+                else raw_config
+            )
+
             link = make_config(saved)
 
-            if not link or not link.startswith((
-                "vless://",
-                "vmess://",
-                "trojan://",
-                "ss://"
-            )):
+            if isinstance(link, dict):
+                link = (
+                    link.get("link")
+                    or link.get("config")
+                    or link.get("url")
+                )
+
+            if not isinstance(link, str):
+                return []
+
+            link = link.strip()
+
+            if not link.startswith(("vless://", "vmess://", "trojan://", "ss://")):
                 return []
 
             parsed = decode_config(link)
 
-            if not parsed:
+            if not isinstance(parsed, dict):
                 return []
 
-            protocol = str(
-                parsed.get("protocol", row["protocol"])
-            ).lower()
-
-            address = str(parsed.get("server", ""))
-            port = int(parsed.get("port") or 0)
-
-            if not address or not 1 <= port <= 65535:
-                return []
-
-            network = str(
-                parsed.get("transport") or "tcp"
-            ).lower()
-
-            security = str(
-                parsed.get("security") or "none"
-            ).lower()
-
-            name = str(
-                parsed.get("name")
-                or saved.get("profile_name")
-                or "PRIME NET"
+            protocol = (
+                parsed.get("protocol")
+                or row["protocol"]
+                or "unknown"
             )
 
-            outbound = (
-                build_outbound(parsed, int(row["id"]))
-                if build_outbound else {}
-            )
+            outbound = None
+
+            if build_outbound:
+                try:
+                    outbound = build_outbound(parsed, int(row["id"]))
+                except Exception:
+                    app.logger.exception("Could not build VPN outbound.")
 
             if not outbound:
-                app.logger.error(
-                    "No Xray outbound could be built for account %s",
+                app.logger.warning(
+                    "No outbound generated for account %s.",
                     row["id"]
                 )
                 return []
 
             return [{
-                "id": int(row["id"]),
-                "uid": "primenet#" + str(row["id"]),
-                "source_id": "primenet",
-                "tag": name,
-                "name": name,
-                "region": "",
-                "country": "",
+                "id": row["id"],
+                "uid": row["id"],
+                "source_id": row["id"],
+                "tag": "prime-server-" + str(row["id"]),
+                "name": row["visible_name"] or row["username"],
                 "protocol": protocol,
-                "transport": network,
-                "network": network,
-                "security": security,
-                "address": address,
-                "port": port,
+                "transport": parsed.get("transport", "tcp"),
+                "network": parsed.get("network", "tcp"),
+                "security": parsed.get("security", ""),
+                "address": parsed.get("address") or parsed.get("server", ""),
+                "port": parsed.get("port"),
                 "link": link,
                 "outbound": outbound
             }]
 
         except Exception:
-            app.logger.exception(
-                "Could not build client server configuration"
-            )
+            app.logger.exception("Could not load account VPN configuration.")
             return []
 
-    # ---------------------------------------------------------
-    # CLIENT SESSION
-    # ---------------------------------------------------------
+    def session_payload(conn, row):
+        row = expire_if_needed(conn, row)
+        status = account_status(row)
 
-    def session_token():
-        header = request.headers.get("Authorization", "")
+        return {
+            "success": True,
+            "profile": profile_data(conn, row),
+            "servers": server_data(row) if status == "active" else [],
+            "brand": "PrimeNet VPN",
+            "blocked_reason": (
+                None if status == "active" else status
+            ),
+            "you": {
+                "id": row["id"],
+                "name": row["visible_name"] or row["username"]
+            }
+        }
 
-        return (
-            header[7:].strip()
-            if header.startswith("Bearer ")
-            else None
+    def create_session(conn, account, device):
+        token = secrets.token_urlsafe(48)
+        timestamp = now()
+
+        execute(
+            conn,
+            """
+            INSERT INTO client_sessions
+            (
+                account_id,
+                session_token,
+                device_id,
+                created_at,
+                last_seen
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                account["id"],
+                token,
+                device["device_id"],
+                timestamp,
+                timestamp
+            )
         )
 
-    def authenticated():
-        token = session_token()
+        return token
+
+    def bearer_token():
+        header = request.headers.get("Authorization", "").strip()
+
+        if header.lower().startswith("bearer "):
+            return header[7:].strip()
+
+        return None
+
+    def authenticated(conn):
+        token = bearer_token()
 
         if not token:
             return None, None
 
-        token_hash = hashlib.sha256(
-            token.encode()
-        ).hexdigest()
+        session = execute(
+            conn,
+            """
+            SELECT *
+            FROM client_sessions
+            WHERE session_token = ?
+            LIMIT 1
+            """,
+            (token,)
+        ).fetchone()
 
-        with database() as db:
-            record = execute(db, """
-                SELECT * FROM client_sessions
-                WHERE token_hash=?
-            """, (token_hash,)).fetchone()
-
-        if not record:
+        if not session:
             return None, None
 
-        row = expire_if_needed(
-            account_by_id(record["account_id"])
+        row = account_by_id(conn, session["account_id"])
+
+        if not row:
+            execute(
+                conn,
+                "DELETE FROM client_sessions WHERE id = ?",
+                (session["id"],)
+            )
+            return None, None
+
+        row = expire_if_needed(conn, row)
+
+        if account_status(row) != "active":
+            execute(
+                conn,
+                "DELETE FROM client_sessions WHERE id = ?",
+                (session["id"],)
+            )
+            return None, None
+
+        device = device_headers()
+        session_device = normalize_device_id(session["device_id"])
+
+        if not device["device_id"] or device["device_id"] != session_device:
+            return None, None
+
+        execute(
+            conn,
+            """
+            UPDATE client_sessions
+            SET last_seen = ?
+            WHERE id = ?
+            """,
+            (now(), session["id"])
         )
 
-        allowed, _ = account_status(row)
-
-        if not allowed:
-            with database() as db:
-                execute(
-                    db,
-                    "DELETE FROM client_sessions WHERE token_hash=?",
-                    (token_hash,)
-                )
-
+        try:
+            register_device(conn, row, device)
+        except ValueError:
             return None, None
 
-        current_device, _, _, _ = device_headers()
+        return row, token
 
-        if current_device != record["device_id"]:
-            return None, None
-
-        with database() as db:
-            execute(db, """
-                UPDATE client_sessions
-                SET last_seen=?
-                WHERE token_hash=?
-            """, (now(), token_hash))
-
-        save_device(row["id"])
-
-        return row, token_hash
-
-    def session_payload(row):
-        allowed, reason = account_status(row)
-
-        return {
-            "profile": profile_data(row),
-            "servers": server_data(row),
-            "brand": "PRIME NET VPN",
-            "blocked_reason": reason,
-            "you": {
-                "ip": request.remote_addr or "",
-                "country": ""
-            }
-        }
-
-    # ---------------------------------------------------------
-    # API: PING
-    # ---------------------------------------------------------
-
-    @api.get("/api/client/ping")
-    def ping():
+    @bp.route("/api/client/ping", methods=["GET"])
+    def client_ping():
         return jsonify({
-            "ok": True,
-            "panel": "PRIME NET VPN"
+            "success": True,
+            "service": "PrimeNet VPN Client API",
+            "status": "online"
         })
 
-    # ---------------------------------------------------------
-    # API: LOGIN
-    # ---------------------------------------------------------
-
-    @api.post("/api/client/login")
-    def login():
+    @bp.route("/api/client/trial/activate", methods=["POST"])
+    def activate_trial():
         data = request.get_json(silent=True) or {}
 
-        username = str(
-            data.get("username", "")
-        ).strip()
+        trial_code = str(
+            data.get("trial_code") or data.get("code") or ""
+        ).strip().upper()
 
-        password = str(data.get("password", ""))
+        device_id = normalize_device_id(
+            data.get("device_id")
+            or request.headers.get("X-Device-Id")
+        )
+
+        device_name = str(
+            data.get("device_name")
+            or request.headers.get("X-Device-Name")
+            or "Android device"
+        ).strip()[:120]
+
+        if not trial_code:
+            return error("Enter your trial code.")
+
+        if not device_id:
+            return error("Device ID is required.")
+
+        device = {
+            "device_id": device_id,
+            "name": device_name,
+            "platform": request.headers.get(
+                "X-Device-Platform", "Android"
+            ),
+            "ip": request.remote_addr or "unknown"
+        }
+
+        try:
+            with database() as conn:
+                row = execute(
+                    conn,
+                    """
+                    SELECT *
+                    FROM accounts
+                    WHERE UPPER(TRIM(trial_code)) = ?
+                    LIMIT 1
+                    """,
+                    (trial_code,)
+                ).fetchone()
+
+                if not row:
+                    return error(
+                        "Invalid trial code.",
+                        404,
+                        "invalid_trial_code"
+                    )
+
+                row = expire_if_needed(conn, row)
+                status = account_status(row)
+
+                if status != "active":
+                    return error(
+                        "This account cannot be activated: " + status,
+                        403,
+                        status
+                    )
+
+                try:
+                    register_device(conn, row, device)
+                except ValueError as exc:
+                    return error(str(exc), 403, "device_registration_failed")
+
+                token = create_session(conn, row, device)
+
+                result = session_payload(conn, row)
+                result["token"] = token
+                result["session_token"] = token
+                result["device_id"] = device_id
+
+                return jsonify(result)
+
+        except Exception:
+            app.logger.exception("Trial activation failed.")
+            return error(
+                "Trial activation failed. Please try again.",
+                500,
+                "activation_error"
+            )
+
+    @bp.route("/api/client/login", methods=["POST"])
+    def client_login():
+        data = request.get_json(silent=True) or {}
+
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "")
 
         if not username or not password:
-            return error(
-                "Enter your username and password.",
-                400
-            )
+            return error("Username and password are required.")
 
-        with database() as db:
-            row = execute(db, """
-                SELECT * FROM accounts
-                WHERE username=?
-            """, (username,)).fetchone()
+        device = device_headers()
 
-        if not row or not verify_password(
-            password, row["password_hash"]
-        ):
-            return error(
-                "Incorrect username or password.",
-                401
-            )
+        if not device["device_id"]:
+            return error("Device ID is required.")
 
-        row = expire_if_needed(row)
+        try:
+            with database() as conn:
+                row = execute(
+                    conn,
+                    """
+                    SELECT *
+                    FROM accounts
+                    WHERE username = ?
+                    LIMIT 1
+                    """,
+                    (username,)
+                ).fetchone()
 
-        allowed, reason = account_status(row)
+                if not row or not verify_password(
+                    password,
+                    row["password_hash"]
+                ):
+                    return error(
+                        "Incorrect username or password.",
+                        401,
+                        "invalid_login"
+                    )
 
-        if not allowed:
-            return error(
-                reason,
-                403,
-                code="account_inactive"
-            )
+                row = expire_if_needed(conn, row)
+                status = account_status(row)
 
-        if not check_device_limit(row):
-            return error(
-                "This login has reached its allowed device limit.",
-                403,
-                code="device_limit",
-                account_limit=int(row["account_limit"])
-            )
+                if status != "active":
+                    return error(
+                        "Account cannot connect: " + status,
+                        403,
+                        status
+                    )
 
-        device_id = save_device(row["id"])
+                try:
+                    register_device(conn, row, device)
+                except ValueError as exc:
+                    return error(str(exc), 403, "device_limit")
 
-        token = secrets.token_urlsafe(48)
+                token = create_session(conn, row, device)
 
-        token_hash = hashlib.sha256(
-            token.encode()
-        ).hexdigest()
+                result = session_payload(conn, row)
+                result["token"] = token
+                result["session_token"] = token
 
-        with database() as db:
-            execute(db, """
-                INSERT INTO client_sessions
-                (token_hash,account_id,device_id,created,last_seen)
-                VALUES (?,?,?,?,?)
-            """, (
-                token_hash,
-                row["id"],
-                device_id,
-                now(),
-                now()
-            ))
+                return jsonify(result)
 
-        result = session_payload(row)
-        result["token"] = token
+        except Exception:
+            app.logger.exception("Client login failed.")
+            return error("Login failed. Please try again.", 500)
 
-        return jsonify(result)
+    @bp.route("/api/client/session", methods=["GET"])
+    def client_session():
+        try:
+            with database() as conn:
+                row, token = authenticated(conn)
 
-    # ---------------------------------------------------------
-    # API: SESSION
-    # ---------------------------------------------------------
+                if not row:
+                    return error(
+                        "Session is invalid or expired.",
+                        401,
+                        "invalid_session"
+                    )
 
-    @api.get("/api/client/session")
-    def get_session():
-        row, _ = authenticated()
+                return jsonify(session_payload(conn, row))
 
-        if not row:
-            return error(
-                "Your session has expired. Please log in again.",
-                401
-            )
+        except Exception:
+            app.logger.exception("Session request failed.")
+            return error("Could not load session.", 500)
 
-        return jsonify(session_payload(row))
+    @bp.route("/api/client/profile", methods=["GET"])
+    def client_profile():
+        try:
+            with database() as conn:
+                row, token = authenticated(conn)
 
-    # ---------------------------------------------------------
-    # API: PROFILE
-    # ---------------------------------------------------------
+                if not row:
+                    return error("Authentication required.", 401)
 
-    @api.get("/api/client/profile")
-    def get_profile():
-        row, _ = authenticated()
+                return jsonify({
+                    "success": True,
+                    "profile": profile_data(conn, row)
+                })
 
-        if not row:
-            return error(
-                "Please log in again.",
-                401
-            )
+        except Exception:
+            app.logger.exception("Profile request failed.")
+            return error("Could not load profile.", 500)
 
+    @bp.route("/api/client/update", methods=["GET"])
+    def client_update():
         return jsonify({
-            "profile": profile_data(row)
+            "success": True,
+            "available": False
         })
 
-    # ---------------------------------------------------------
-    # API: UPDATE CHECK
-    # ---------------------------------------------------------
-
-    @api.get("/api/client/update")
-    def update():
-        return jsonify({
-            "available": False,
-            "mandatory": False,
-            "version": request.args.get("version", ""),
-            "url": "",
-            "notes": ""
-        })
-
-    # ---------------------------------------------------------
-    # API: LOGOUT
-    # ---------------------------------------------------------
-
-    @api.post("/api/client/logout")
+    @bp.route("/api/client/logout", methods=["POST"])
     def client_logout():
-        token = session_token()
+        token = bearer_token()
 
-        if token:
-            token_hash = hashlib.sha256(
-                token.encode()
-            ).hexdigest()
+        if not token:
+            return jsonify({"success": True})
 
-            with database() as db:
+        try:
+            with database() as conn:
                 execute(
-                    db,
-                    "DELETE FROM client_sessions WHERE token_hash=?",
-                    (token_hash,)
+                    conn,
+                    "DELETE FROM client_sessions WHERE session_token = ?",
+                    (token,)
                 )
 
-        return jsonify({"ok": True})
+            return jsonify({"success": True})
 
-    # ---------------------------------------------------------
-    # API: RELEASE DEVICE
-    # ---------------------------------------------------------
+        except Exception:
+            app.logger.exception("Logout failed.")
+            return error("Logout failed.", 500)
 
-    @api.post("/api/client/devices/release")
+    @bp.route("/api/client/heartbeat", methods=["POST"])
+    def client_heartbeat():
+        try:
+            with database() as conn:
+                row, token = authenticated(conn)
+
+                if not row:
+                    return error("Authentication required.", 401)
+
+                return jsonify({
+                    "success": True,
+                    "can_connect": account_status(row) == "active",
+                    "blocked_reason": (
+                        None
+                        if account_status(row) == "active"
+                        else account_status(row)
+                    ),
+                    "profile": profile_data(conn, row)
+                })
+
+        except Exception:
+            app.logger.exception("Heartbeat failed.")
+            return error("Heartbeat failed.", 500)
+
+    @bp.route("/api/client/devices/release", methods=["POST"])
     def release_device():
         data = request.get_json(silent=True) or {}
 
-        target_id = str(
-            data.get("id", "")
-        ).strip()
+        device_id = normalize_device_id(
+            data.get("device_id")
+        )
 
-        if not target_id:
+        if not device_id:
             return error("Device ID is required.")
 
-        row, _ = authenticated()
+        try:
+            with database() as conn:
+                row, token = authenticated(conn)
 
-        if not row:
-            username = str(
-                data.get("username", "")
-            ).strip()
+                if not row:
+                    return error("Authentication required.", 401)
 
-            password = str(data.get("password", ""))
-
-            with database() as db:
-                row = execute(db, """
-                    SELECT * FROM accounts
-                    WHERE username=?
-                """, (username,)).fetchone()
-
-            if not row or not verify_password(
-                password, row["password_hash"]
-            ):
-                return error(
-                    "Incorrect username or password.",
-                    401
+                current_device = normalize_device_id(
+                    request.headers.get("X-Device-Id")
                 )
 
-        own_id, _, _, _ = device_headers()
+                if device_id == current_device:
+                    return error(
+                        "You cannot release the device currently in use."
+                    )
 
-        if target_id == own_id:
-            return error(
-                "You cannot release this device."
-            )
+                execute(
+                    conn,
+                    """
+                    DELETE FROM client_sessions
+                    WHERE account_id = ? AND device_id = ?
+                    """,
+                    (row["id"], device_id)
+                )
 
-        with database() as db:
-            execute(db, """
-                DELETE FROM client_devices
-                WHERE account_id=? AND device_id=?
-            """, (row["id"], target_id))
+                result = execute(
+                    conn,
+                    """
+                    DELETE FROM client_devices
+                    WHERE account_id = ? AND device_id = ?
+                    """,
+                    (row["id"], device_id)
+                )
 
-            execute(db, """
-                DELETE FROM client_sessions
-                WHERE account_id=? AND device_id=?
-            """, (row["id"], target_id))
+                if result.rowcount:
+                    execute(
+                        conn,
+                        """
+                        UPDATE accounts
+                        SET device_id = NULL,
+                            device_name = NULL,
+                            device_activated_at = NULL
+                        WHERE id = ? AND device_id = ?
+                        """,
+                        (row["id"], device_id)
+                    )
 
-        return jsonify({
-            "devices": device_list(row["id"])
-        })
+                return jsonify({
+                    "success": True,
+                    "released": result.rowcount > 0
+                })
 
-    # ---------------------------------------------------------
-    # API: HEARTBEAT
-    # ---------------------------------------------------------
+        except Exception:
+            app.logger.exception("Device release failed.")
+            return error("Could not release device.", 500)
 
-    @api.post("/api/client/heartbeat")
-    def heartbeat():
-        row, _ = authenticated()
-
-        if not row:
-            return error(
-                "Please log in again.",
-                401
-            )
-
-        allowed, reason = account_status(row)
-
-        return jsonify({
-            "profile": profile_data(row),
-            "can_connect": allowed,
-            "blocked_reason": reason
-        })
-
-    # ---------------------------------------------------------
-    # REGISTER ROUTES
-    # ---------------------------------------------------------
-
-    app.register_blueprint(api)
+    app.register_blueprint(bp)
