@@ -59,13 +59,19 @@ PROTOCOL_FORM = r"""
     <input name="proxy_address"
            placeholder="http://proxy.example.com:8080">
 
-    <label>Proxy port</label>
+    <label>Proxy port (optional if included in address)</label>
     <input name="proxy_port" type="number"
            min="1" max="65535" placeholder="8080">
 
+    <label>Custom payload</label>
+    <textarea name="payload" rows="6"
+      placeholder="CONNECT [host_port] HTTP/1.1[crlf]Host: example.com[crlf][crlf]"
+      style="width:100%;box-sizing:border-box"></textarea>
+
     <p class="help">
-      Enter the proxy address using http://, https:// or socks5://
-      and include its port.
+      Proxy address supports http://, https:// and socks5://.
+      Enter the custom payload exactly as supplied by your proxy provider.
+      Use [crlf] for line breaks where required.
     </p>
   </div>
 </div>
