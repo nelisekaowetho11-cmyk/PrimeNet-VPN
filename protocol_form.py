@@ -56,11 +56,11 @@ PROTOCOL_FORM = r"""
 
   <div id="proxyfields" style="display:none">
     <label>Proxy address</label>
-    <input name="proxy_address"
+    <input name="proxy_address" id="proxy_address"
            placeholder="http://proxy.example.com:8080">
 
     <label>Proxy port (optional if included in address)</label>
-    <input name="proxy_port" type="number"
+    <input name="proxy_port" id="proxy_port" type="number"
            min="1" max="65535" placeholder="8080">
 
     <label>Custom payload</label>
@@ -69,9 +69,10 @@ PROTOCOL_FORM = r"""
       style="width:100%;box-sizing:border-box"></textarea>
 
     <p class="help">
-      Proxy address supports http://, https:// and socks5://.
-      Enter the custom payload exactly as supplied by your proxy provider.
-      Use [crlf] for line breaks where required.
+      Supported proxy schemes: http://, https:// and socks5://.
+      Enter the proxy address supplied by your provider.
+      A port may be included in the address or entered separately.
+      Use [crlf] for line breaks in custom payloads.
     </p>
   </div>
 </div>
@@ -103,13 +104,9 @@ function buildFields(){
 
   if(p === "VLESS"){
     pf += inputField("UUID", "secret", "VLESS UUID");
-    pf += inputField(
-      "Flow (optional)", "flow", "e.g. xtls-rprx-vision"
-    );
+    pf += inputField("Flow (optional)", "flow", "e.g. xtls-rprx-vision");
   } else if(p === "TROJAN"){
-    pf += inputField(
-      "Trojan password", "secret", "Password", "password"
-    );
+    pf += inputField("Trojan password", "secret", "Password", "password");
   } else if(p === "VMESS"){
     pf += inputField("UUID", "secret", "VMess UUID");
 
@@ -146,9 +143,7 @@ function buildFields(){
     tf += inputField("Path", "path", "/");
     tf += inputField("Host header (optional)", "host", "Host name");
   } else if(t === "grpc"){
-    tf += inputField(
-      "gRPC service name", "service_name", "Service name"
-    );
+    tf += inputField("gRPC service name", "service_name", "Service name");
 
     tf += selectField("gRPC mode", "grpc_mode", [
       {value:"gun", label:"gun"},
@@ -163,26 +158,14 @@ function buildFields(){
 
   if(s === "tls"){
     sf += inputField("Server name (SNI)", "sni", "example.com");
-    sf += inputField(
-      "TLS fingerprint (optional)", "fingerprint", "chrome"
-    );
-    sf += inputField(
-      "ALPN (optional)", "alpn", "h2,http/1.1"
-    );
+    sf += inputField("TLS fingerprint (optional)", "fingerprint", "chrome");
+    sf += inputField("ALPN (optional)", "alpn", "h2,http/1.1");
   } else if(s === "reality"){
     sf += inputField("Server name (SNI)", "sni", "example.com");
-    sf += inputField(
-      "REALITY public key", "public_key", "Public key"
-    );
-    sf += inputField(
-      "REALITY short ID", "short_id", "Short ID"
-    );
-    sf += inputField(
-      "Fingerprint", "fingerprint", "chrome"
-    );
-    sf += inputField(
-      "SpiderX (optional)", "spider_x", "/"
-    );
+    sf += inputField("REALITY public key", "public_key", "Public key");
+    sf += inputField("REALITY short ID", "short_id", "Short ID");
+    sf += inputField("Fingerprint", "fingerprint", "chrome");
+    sf += inputField("SpiderX (optional)", "spider_x", "/");
   }
 
   const isShadowsocks = p === "SHADOWSOCKS";
@@ -204,11 +187,48 @@ function buildFields(){
 }
 
 function toggleProxyFields(){
-  const enabled = document.getElementById("proxy").value === "true";
+  const enabled =
+    document.getElementById("proxy").value === "true";
 
-  document.getElementById("proxyfields").style.display =
-    enabled ? "block" : "none";
+  const fields = document.getElementById("proxyfields");
+  const address = document.getElementById("proxy_address");
+  const port = document.getElementById("proxy_port");
+
+  fields.style.display = enabled ? "block" : "none";
+
+  address.required = enabled;
+
+  if(!enabled){
+    address.setCustomValidity("");
+  }
 }
+
+document.addEventListener("submit", function(event){
+  const proxy = document.getElementById("proxy");
+
+  if(!proxy || proxy.value !== "true") return;
+
+  const address = document.getElementById("proxy_address");
+  const value = address.value.trim();
+
+  if(!value){
+    event.preventDefault();
+    address.setCustomValidity(
+      "Enter a proxy address or select No under Use proxy."
+    );
+    address.reportValidity();
+    address.focus();
+    return;
+  }
+
+  address.setCustomValidity("");
+}, true);
+
+document.addEventListener("input", function(event){
+  if(event.target && event.target.id === "proxy_address"){
+    event.target.setCustomValidity("");
+  }
+});
 
 buildFields();
 toggleProxyFields();
