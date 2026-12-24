@@ -23,6 +23,7 @@ verify_password = db_module.verify_password
 normalize_device_id = db_module.normalize_device_id
 register_account_device = db_module.register_account_device
 release_account_device = db_module.release_account_device
+import vpn_config as vpn_config_module
 from vpn_config import make_config, decode_config, bytes_from_form, format_bytes
 
 
@@ -1389,6 +1390,68 @@ def owner_login_method():
 # =========================================================
 
 
+def build_android_server_data(config, account_id):
+    """
+    Convert the panel's saved protocol config into the exact server structure
+    consumed by the Android client. Keep both proxy and VPN outbounds together:
+    the VPN outbound may detour through the panel-configured proxy.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("Stored VPN configuration must be an object.")
+
+    builder = getattr(vpn_config_module, "build_outbounds", None)
+    built = None
+    if callable(builder):
+        try:
+            built = builder(config, account_id)
+        except TypeError:
+            built = builder(config)
+
+    if isinstance(built, dict):
+        outbounds = built.get("outbounds")
+        if not isinstance(outbounds, list):
+            outbounds = [built]
+    elif isinstance(built, list):
+        outbounds = built
+    else:
+        single_builder = getattr(vpn_config_module, "build_outbound", None)
+        if not callable(single_builder):
+            raise ValueError("VPN outbound builder is unavailable.")
+        try:
+            single = single_builder(config, account_id)
+        except TypeError:
+            single = single_builder(config)
+        outbounds = [single]
+
+    outbounds = [item for item in outbounds if isinstance(item, dict)]
+    if not outbounds:
+        raise ValueError("No usable VPN outbounds were generated.")
+
+    protocol_types = {"vless", "vmess", "trojan", "shadowsocks"}
+    vpn_outbound = next(
+        (
+            item for item in outbounds
+            if str(item.get("type") or "").lower() in protocol_types
+            and str(item.get("tag") or "") not in {"direct", "block", "prime-proxy"}
+        ),
+        None,
+    )
+    if vpn_outbound is None:
+        raise ValueError("The saved configuration has no supported VPN outbound.")
+
+    server = {
+        "name": "Prime Server",
+        "server": config.get("server") or "",
+        "port": int(config.get("port") or 0),
+        "protocol": str(config.get("protocol") or "").lower(),
+        "outbound": vpn_outbound,
+        "outbounds": outbounds,
+        "tag": vpn_outbound.get("tag") or "primenet",
+        "can_connect": True,
+    }
+    return server, outbounds
+
+
 @app.route("/api/client/trial/activate", methods=["POST"])
 def client_trial_activate():
     """Verify a panel-issued trial code against the exact registered Device ID."""
@@ -1587,10 +1650,40 @@ def client_session():
             (account["id"], device_id)
         )
 
+    try:
+        server, outbounds = build_android_server_data(config, account["id"])
+    except (TypeError, ValueError, KeyError) as exc:
+        app.logger.exception("Could not build Android VPN configuration for account %s", account["id"])
+        return jsonify({
+            "success": False,
+            "message": "The saved VPN configuration could not be prepared: " + str(exc),
+        }), 500
+
+    quota_bytes = int(account.get("quota_bytes") or 0)
+    traffic_used_bytes = int(account.get("traffic_used_bytes") or 0)
+    remaining_bytes = max(0, quota_bytes - traffic_used_bytes) if quota_bytes > 0 else 0
+
+    # The Android app's current session parser reads profile + servers.
+    # Keep the older top-level fields as well for backward compatibility.
     return jsonify({
         "success": True,
         "message": "Session is active.",
         "status": status,
+        "profile": {
+            "status": status,
+            "can_connect": True,
+            "unlimited": quota_bytes <= 0,
+            "traffic_limit_gb": quota_bytes / (1024 ** 3) if quota_bytes > 0 else 0,
+            "used": traffic_used_bytes,
+            "left": remaining_bytes,
+            "quota_bytes": quota_bytes,
+            "traffic_used_bytes": traffic_used_bytes,
+            "expires": account.get("expires"),
+            "custom_message": account.get("custom_message") or "",
+            "devices": [],
+        },
+        "servers": [server],
+        "outbounds": outbounds,
         "account_name": account.get("visible_name") or "",
         "creation_method": account.get("creation_method") or "",
         "trial_code": account.get("trial_code") or "",
@@ -1598,8 +1691,8 @@ def client_session():
         "config": config,
         "expires": account.get("expires"),
         "custom_message": account.get("custom_message") or "",
-        "quota_bytes": int(account.get("quota_bytes") or 0),
-        "traffic_used_bytes": int(account.get("traffic_used_bytes") or 0),
+        "quota_bytes": quota_bytes,
+        "traffic_used_bytes": traffic_used_bytes,
     })
 
 
