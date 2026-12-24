@@ -1,12 +1,10 @@
 
 import json
 import base64
-import uuid
 from urllib.parse import (
     urlparse,
     parse_qs,
-    unquote,
-    quote
+    unquote
 )
 
 
@@ -15,6 +13,14 @@ SUPPORTED_PROTOCOLS = {
     "VMESS",
     "TROJAN",
     "SHADOWSOCKS"
+}
+
+SUPPORTED_TRANSPORTS = {
+    "tcp",
+    "ws",
+    "grpc",
+    "httpupgrade",
+    "xhttp"
 }
 
 
@@ -54,6 +60,15 @@ def bytes_from_form(value, unit="MB"):
     return int(amount * multipliers[unit])
 
 
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+
+    return str(value or "").strip().lower() in (
+        "1", "true", "yes", "on", "enabled"
+    )
+
+
 def _decode_vmess(link):
     encoded = link[8:].strip()
 
@@ -71,13 +86,16 @@ def _decode_vmess(link):
     if not server or not port or not secret:
         raise ValueError("VMess configuration is incomplete.")
 
+    tls_value = str(data.get("tls", "none")).lower()
+    security = "tls" if tls_value in ("tls", "true", "1") else "none"
+
     return {
         "protocol": "VMESS",
         "server": server,
         "port": int(port),
         "secret": secret,
-        "transport": data.get("net", "tcp").lower(),
-        "security": data.get("tls", "none").lower(),
+        "transport": str(data.get("net", "tcp")).lower(),
+        "security": security,
         "sni": data.get("sni", ""),
         "path": data.get("path", ""),
         "host": data.get("host", ""),
@@ -90,6 +108,8 @@ def _decode_vmess(link):
         "method": "",
         "proxy": False,
         "proxy_port": 8080,
+        "proxy_address": "",
+        "payload": "",
         "mux": False,
         "name": data.get("ps", "VMess")
     }
@@ -143,6 +163,8 @@ def _decode_shadowsocks(link):
         "service_name": "",
         "proxy": False,
         "proxy_port": 8080,
+        "proxy_address": "",
+        "payload": "",
         "mux": False,
         "name": "Shadowsocks"
     }
@@ -161,7 +183,6 @@ def decode_config(value):
         return _decode_shadowsocks(link)
 
     if link.startswith(("vless://", "trojan://")):
-
         protocol = (
             "VLESS" if link.startswith("vless://")
             else "TROJAN"
@@ -175,20 +196,13 @@ def decode_config(value):
         if not parsed.hostname or not parsed.port or not secret:
             raise ValueError("Configuration is incomplete.")
 
-        security = query.get("security", ["none"])[0].lower()
-
-        transport = query.get(
-            "type",
-            ["tcp"]
-        )[0].lower()
-
         return {
             "protocol": protocol,
             "server": parsed.hostname,
             "port": int(parsed.port),
             "secret": secret,
-            "transport": transport,
-            "security": security,
+            "transport": query.get("type", ["tcp"])[0].lower(),
+            "security": query.get("security", ["none"])[0].lower(),
             "sni": query.get("sni", [""])[0],
             "path": query.get("path", [""])[0],
             "host": query.get("host", [""])[0],
@@ -201,6 +215,8 @@ def decode_config(value):
             "method": "",
             "proxy": False,
             "proxy_port": 8080,
+            "proxy_address": "",
+            "payload": "",
             "mux": False,
             "name": unquote(parsed.fragment or protocol)
         }
@@ -211,15 +227,25 @@ def decode_config(value):
 def make_config(data):
     data = dict(data or {})
 
-    protocol = str(
-        data.get("protocol", "")
-    ).upper()
+    protocol = str(data.get("protocol", "")).strip().upper()
 
     if protocol not in SUPPORTED_PROTOCOLS:
         raise ValueError("Unsupported protocol.")
 
-    server = str(data.get("server", "")).strip()
-    secret = str(data.get("secret", "")).strip()
+    server = str(
+        data.get("server")
+        or data.get("address")
+        or data.get("add")
+        or ""
+    ).strip()
+
+    secret = str(
+        data.get("secret")
+        or data.get("uuid")
+        or data.get("id")
+        or data.get("password")
+        or ""
+    ).strip()
 
     try:
         port = int(data.get("port"))
@@ -235,17 +261,10 @@ def make_config(data):
     if not secret:
         raise ValueError("VPN secret is required.")
 
-    transport = str(
-        data.get("transport", "tcp")
-    ).lower()
+    transport = str(data.get("transport", "tcp")).strip().lower()
+    security = str(data.get("security", "none")).strip().lower()
 
-    security = str(
-        data.get("security", "none")
-    ).lower()
-
-    if transport not in (
-        "tcp", "ws", "grpc", "httpupgrade", "xhttp"
-    ):
+    if transport not in SUPPORTED_TRANSPORTS:
         raise ValueError("Unsupported transport.")
 
     if security not in ("none", "tls", "reality"):
@@ -271,6 +290,14 @@ def make_config(data):
     if transport == "grpc" and not data.get("service_name"):
         raise ValueError("gRPC service name is required.")
 
+    try:
+        proxy_port = int(data.get("proxy_port") or 8080)
+    except (ValueError, TypeError):
+        raise ValueError("Invalid proxy port.")
+
+    if not 1 <= proxy_port <= 65535:
+        raise ValueError("Invalid proxy port.")
+
     result = {
         "protocol": protocol,
         "server": server,
@@ -278,19 +305,345 @@ def make_config(data):
         "secret": secret,
         "transport": transport,
         "security": security,
-        "sni": str(data.get("sni", "")),
-        "path": str(data.get("path", "")),
-        "host": str(data.get("host", "")),
-        "flow": str(data.get("flow", "")),
-        "public_key": str(data.get("public_key", "")),
-        "short_id": str(data.get("short_id", "")),
-        "fingerprint": str(data.get("fingerprint", "")),
-        "alpn": str(data.get("alpn", "")),
-        "service_name": str(data.get("service_name", "")),
-        "method": str(data.get("method", "")),
-        "proxy": bool(data.get("proxy", False)),
-        "proxy_port": int(data.get("proxy_port") or 8080),
-        "mux": bool(data.get("mux", False))
+        "sni": str(data.get("sni", "") or "").strip(),
+        "path": str(data.get("path", "") or ""),
+        "host": str(data.get("host", "") or "").strip(),
+        "flow": str(data.get("flow", "") or "").strip(),
+        "public_key": str(data.get("public_key", "") or "").strip(),
+        "short_id": str(data.get("short_id", "") or "").strip(),
+        "fingerprint": str(data.get("fingerprint", "") or "").strip(),
+        "alpn": str(data.get("alpn", "") or "").strip(),
+        "service_name": str(data.get("service_name", "") or "").strip(),
+        "method": str(data.get("method", "") or "").strip(),
+        "proxy": _as_bool(data.get("proxy")),
+        "proxy_port": proxy_port,
+        "proxy_address": str(data.get("proxy_address", "") or "").strip(),
+        "payload": str(data.get("payload", "") or ""),
+        "credential_field": str(
+            data.get("credential_field", "") or ""
+        ).strip(),
+        "mux": _as_bool(data.get("mux"))
     }
 
+    # Preserve optional panel fields without silently discarding them.
+    for field in (
+        "proxy_username",
+        "proxy_password",
+        "proxy_type",
+        "header_type",
+        "seed",
+        "grpc_mode",
+        "spider_x"
+    ):
+        if field in data:
+            result[field] = data[field]
+
+    if result["proxy"] and not result["proxy_address"]:
+        raise ValueError(
+            "Proxy is enabled but its address is missing."
+        )
+
     return result
+
+
+# -------------------------------------------------------------
+# PROXY CONFIGURATION
+# -------------------------------------------------------------
+
+def _parse_proxy_address(data):
+    """
+    Accepts:
+      host:port
+      http://host:port
+      https://host:port
+      socks5://host:port
+
+    Proxy credentials may be included in the URL or supplied
+    separately as proxy_username and proxy_password.
+    """
+
+    address = str(data.get("proxy_address") or "").strip()
+
+    if not address:
+        raise ValueError("Proxy address is required.")
+
+    if "://" not in address:
+        address = "http://" + address
+
+    try:
+        parsed = urlparse(address)
+
+        host = parsed.hostname
+        port = parsed.port or int(data.get("proxy_port") or 8080)
+
+    except Exception:
+        raise ValueError("Invalid proxy address.")
+
+    if not host:
+        raise ValueError("Proxy host is missing.")
+
+    if not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid proxy port.")
+
+    scheme = parsed.scheme.lower()
+
+    if scheme in ("http", "https"):
+        proxy_type = "http"
+    elif scheme in ("socks5", "socks"):
+        proxy_type = "socks"
+    else:
+        raise ValueError("Unsupported proxy type.")
+
+    username = (
+        unquote(parsed.username)
+        if parsed.username
+        else str(data.get("proxy_username") or "")
+    )
+
+    password = (
+        unquote(parsed.password)
+        if parsed.password
+        else str(data.get("proxy_password") or "")
+    )
+
+    result = {
+        "type": proxy_type,
+        "tag": "prime-proxy",
+        "server": host,
+        "server_port": int(port)
+    }
+
+    if username:
+        result["username"] = username
+
+    if password:
+        result["password"] = password
+
+    if scheme == "https":
+        result["tls"] = {
+            "enabled": True,
+            "server_name": host
+        }
+
+    return result
+
+
+# -------------------------------------------------------------
+# SING-BOX TRANSPORT AND TLS
+# -------------------------------------------------------------
+
+def _build_transport(data):
+    transport = str(data.get("transport", "tcp")).lower()
+
+    if transport == "tcp":
+        return None
+
+    if transport == "ws":
+        result = {
+            "type": "ws"
+        }
+
+        path = str(data.get("path") or "")
+        host = str(data.get("host") or "").strip()
+
+        if path:
+            result["path"] = path
+
+        if host:
+            result["headers"] = {
+                "Host": host
+            }
+
+        return result
+
+    if transport == "grpc":
+        service_name = str(data.get("service_name") or "").strip()
+
+        if not service_name:
+            raise ValueError("gRPC service name is required.")
+
+        return {
+            "type": "grpc",
+            "service_name": service_name
+        }
+
+    if transport == "httpupgrade":
+        result = {
+            "type": "httpupgrade"
+        }
+
+        path = str(data.get("path") or "")
+        host = str(data.get("host") or "").strip()
+
+        if path:
+            result["path"] = path
+
+        if host:
+            result["headers"] = {
+                "Host": host
+            }
+
+        return result
+
+    if transport == "xhttp":
+        raise ValueError(
+            "XHTTP is not generated by this sing-box configuration builder."
+        )
+
+    raise ValueError("Unsupported transport.")
+
+
+def _build_tls(data):
+    security = str(data.get("security", "none")).lower()
+
+    if security == "none":
+        return None
+
+    sni = str(data.get("sni") or "").strip()
+
+    if not sni:
+        raise ValueError("TLS server name is required.")
+
+    tls = {
+        "enabled": True,
+        "server_name": sni
+    }
+
+    fingerprint = str(data.get("fingerprint") or "").strip()
+
+    if fingerprint:
+        tls["utls"] = {
+            "enabled": True,
+            "fingerprint": fingerprint
+        }
+
+    alpn = str(data.get("alpn") or "").strip()
+
+    if alpn:
+        tls["alpn"] = [
+            item.strip()
+            for item in alpn.split(",")
+            if item.strip()
+        ]
+
+    if security == "reality":
+        if not data.get("public_key"):
+            raise ValueError("REALITY public key is required.")
+
+        reality = {
+            "enabled": True,
+            "public_key": str(data["public_key"]).strip()
+        }
+
+        short_id = str(data.get("short_id") or "").strip()
+
+        if short_id:
+            reality["short_id"] = short_id
+
+        tls["reality"] = reality
+
+    return tls
+
+
+# -------------------------------------------------------------
+# SING-BOX OUTBOUND GENERATION
+# -------------------------------------------------------------
+
+def build_outbound(data, account_id):
+    """
+    Builds the VPN server outbound.
+
+    If a proxy is enabled, the VPN outbound references the proxy
+    using sing-box's detour field. The proxy outbound itself is
+    returned separately by build_outbounds().
+    """
+
+    data = make_config(data)
+
+    protocol = data["protocol"]
+    tag = "prime-server-" + str(account_id)
+
+    outbound = {
+        "tag": tag,
+        "server": data["server"],
+        "server_port": data["port"]
+    }
+
+    if protocol == "VLESS":
+        outbound["type"] = "vless"
+        outbound["uuid"] = data["secret"]
+
+        if data.get("flow"):
+            outbound["flow"] = data["flow"]
+
+    elif protocol == "VMESS":
+        outbound["type"] = "vmess"
+        outbound["uuid"] = data["secret"]
+        outbound["security"] = "auto"
+
+    elif protocol == "TROJAN":
+        outbound["type"] = "trojan"
+        outbound["password"] = data["secret"]
+
+    elif protocol == "SHADOWSOCKS":
+        outbound["type"] = "shadowsocks"
+        outbound["method"] = data["method"]
+        outbound["password"] = data["secret"]
+
+    tls = _build_tls(data)
+
+    if tls:
+        outbound["tls"] = tls
+
+    transport = _build_transport(data)
+
+    if transport:
+        outbound["transport"] = transport
+
+    if data.get("mux"):
+        outbound["multiplex"] = {
+            "enabled": True
+        }
+
+    if data.get("proxy"):
+        outbound["detour"] = "prime-proxy"
+
+    return outbound
+
+
+def build_outbounds(data, account_id):
+    """
+    Returns all outbounds needed by the account.
+
+    Order:
+      1. Optional proxy outbound.
+      2. VPN server outbound.
+
+    The caller must put this complete list into the sing-box
+    configuration's top-level 'outbounds' array.
+    """
+
+    data = make_config(data)
+
+    result = []
+
+    if data.get("proxy"):
+        result.append(_parse_proxy_address(data))
+
+    result.append(build_outbound(data, account_id))
+
+    return result
+
+
+def build_sing_box_config(data, account_id):
+    """
+    Builds a minimal complete sing-box configuration containing
+    the generated proxy and VPN outbounds.
+
+    This helper does not replace the app's TUN, DNS, or routing
+    configuration. Those remain the responsibility of HomeScreen.
+    """
+
+    return {
+        "outbounds": build_outbounds(data, account_id)
+    }
