@@ -1,3 +1,4 @@
+
 import json
 import secrets
 from datetime import date, datetime, timezone
@@ -49,9 +50,11 @@ def register_client_api(
                 request.headers.get("X-Device-Platform")
                 or "Android"
             ).strip()[:80],
-            "ip": request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                  or request.remote_addr
-                  or "unknown"
+            "ip": request.headers.get(
+                "X-Forwarded-For", ""
+            ).split(",")[0].strip()
+            or request.remote_addr
+            or "unknown"
         }
 
     def account_by_id(conn, account_id):
@@ -178,7 +181,9 @@ def register_client_api(
         ).fetchone()
 
         if existing and int(existing["account_id"]) != int(account_id):
-            raise ValueError("This Device ID is already registered to another account.")
+            raise ValueError(
+                "This Device ID is already registered to another account."
+            )
 
         legacy = execute(
             conn,
@@ -193,7 +198,9 @@ def register_client_api(
         ).fetchone()
 
         if legacy:
-            raise ValueError("This Device ID is already registered to another account.")
+            raise ValueError(
+                "This Device ID is already registered to another account."
+            )
 
         registered = execute(
             conn,
@@ -206,15 +213,15 @@ def register_client_api(
             (account_id, device_id)
         ).fetchone()
 
+        timestamp = now()
+        device_name = device.get("name") or "Android device"
+
         if not registered:
             count = device_count(conn, account_id)
             limit = max(1, int(account["account_limit"] or 1))
 
             if count >= limit:
                 raise ValueError("Device limit reached.")
-
-            timestamp = now()
-            device_name = device.get("name") or "Android device"
 
             execute(
                 conn,
@@ -240,9 +247,6 @@ def register_client_api(
                 )
             )
         else:
-            timestamp = now()
-            device_name = device.get("name") or "Android device"
-
             execute(
                 conn,
                 """
@@ -272,8 +276,8 @@ def register_client_api(
             """,
             (
                 device_id,
-                device.get("name") or "Android device",
-                now(),
+                device_name,
+                timestamp,
                 account_id
             )
         )
@@ -331,10 +335,126 @@ def register_client_api(
             "owner": row["creator_name"] or ""
         }
 
+    # ---------------------------------------------------------
+    # VPN CONFIGURATION
+    # ---------------------------------------------------------
+
+    def normalize_saved_config(saved):
+        """
+        Accept either:
+        1. A structured configuration dictionary saved by the panel.
+        2. A supported VPN URI saved by the clipboard/import method.
+
+        Structured configurations are kept as dictionaries so additional
+        fields such as proxy_address and payload are not discarded.
+        """
+
+        if isinstance(saved, str):
+            value = saved.strip()
+
+            if value.startswith((
+                "vless://",
+                "vmess://",
+                "trojan://",
+                "ss://"
+            )):
+                parsed = decode_config(value)
+
+                if not isinstance(parsed, dict):
+                    raise ValueError("Could not decode the VPN link.")
+
+                return parsed, value
+
+            try:
+                saved = json.loads(value)
+            except (ValueError, TypeError):
+                raise ValueError("Saved VPN configuration is invalid.")
+
+        if isinstance(saved, list):
+            if not saved:
+                raise ValueError("Saved VPN configuration is empty.")
+            saved = saved[0]
+
+        if not isinstance(saved, dict):
+            raise ValueError("Saved VPN configuration must be an object.")
+
+        if isinstance(saved.get("config"), dict):
+            saved = saved["config"]
+
+        # Legacy configurations may contain a VPN link inside a field.
+        saved_link = (
+            saved.get("link")
+            or saved.get("url")
+        )
+
+        if (
+            isinstance(saved_link, str)
+            and saved_link.strip().startswith((
+                "vless://",
+                "vmess://",
+                "trojan://",
+                "ss://"
+            ))
+        ):
+            parsed = decode_config(saved_link.strip())
+
+            if not isinstance(parsed, dict):
+                raise ValueError("Could not decode the saved VPN link.")
+
+            # Preserve panel fields which are not part of the URI.
+            parsed = {**parsed, **saved}
+            return parsed, saved_link.strip()
+
+        # Normalize the structured configuration.
+        normalized = make_config(saved)
+
+        if isinstance(normalized, str):
+            value = normalized.strip()
+
+            if value.startswith((
+                "vless://",
+                "vmess://",
+                "trojan://",
+                "ss://"
+            )):
+                parsed = decode_config(value)
+
+                if not isinstance(parsed, dict):
+                    raise ValueError("Could not decode normalized VPN link.")
+
+                parsed = {**parsed, **saved}
+                return parsed, value
+
+            raise ValueError("Configuration normalization failed.")
+
+        if not isinstance(normalized, dict):
+            raise ValueError("Configuration normalization failed.")
+
+        # Keep all original panel fields, including proxy and payload.
+        parsed = {**saved, **normalized}
+
+        # Restore extra fields if make_config does not recognize them.
+        for field in (
+            "proxy_address",
+            "payload",
+            "credential_field",
+            "proxy",
+            "proxy_port",
+            "mux"
+        ):
+            if field in saved:
+                parsed[field] = saved[field]
+
+        return parsed, None
+
     def server_data(row):
         raw_config = row["config_json"]
 
         if not raw_config:
+            app.logger.warning(
+                "Account %s has no saved VPN configuration.",
+                row["id"]
+            )
             return []
 
         try:
@@ -344,67 +464,73 @@ def register_client_api(
                 else raw_config
             )
 
-            link = make_config(saved)
+            parsed, link = normalize_saved_config(saved)
 
-            if isinstance(link, dict):
-                link = (
-                    link.get("link")
-                    or link.get("config")
-                    or link.get("url")
-                )
-
-            if not isinstance(link, str):
-                return []
-
-            link = link.strip()
-
-            if not link.startswith(("vless://", "vmess://", "trojan://", "ss://")):
-                return []
-
-            parsed = decode_config(link)
-
-            if not isinstance(parsed, dict):
-                return []
-
-            protocol = (
+            protocol = str(
                 parsed.get("protocol")
                 or row["protocol"]
                 or "unknown"
+            ).upper()
+
+            if protocol not in (
+                "VLESS",
+                "VMESS",
+                "TROJAN",
+                "SHADOWSOCKS"
+            ):
+                raise ValueError(
+                    "Unsupported VPN protocol: " + protocol
+                )
+
+            server_address = (
+                parsed.get("server")
+                or parsed.get("address")
+                or parsed.get("add")
+                or ""
             )
 
-            outbound = None
+            server_port = parsed.get("port")
 
-            if build_outbound:
-                try:
-                    outbound = build_outbound(parsed, int(row["id"]))
-                except Exception:
-                    app.logger.exception("Could not build VPN outbound.")
-
-            if not outbound:
-                app.logger.warning(
-                    "No outbound generated for account %s.",
-                    row["id"]
+            if not server_address or not server_port:
+                raise ValueError(
+                    "VPN configuration is missing its server address or port."
                 )
-                return []
+
+            if not build_outbound:
+                raise ValueError(
+                    "The VPN outbound builder is not configured."
+                )
+
+            # Pass the complete structured configuration to the builder.
+            # Do not turn it into a URI and decode it again.
+            outbound = build_outbound(parsed, int(row["id"]))
+
+            if not isinstance(outbound, dict) or not outbound:
+                raise ValueError(
+                    "The VPN outbound builder returned an invalid configuration."
+                )
 
             return [{
                 "id": row["id"],
                 "uid": row["id"],
                 "source_id": row["id"],
                 "tag": "prime-server-" + str(row["id"]),
-                "name": row["visible_name"] or row["username"],
+                "name": "Prime Server",
                 "protocol": protocol,
                 "transport": parsed.get("transport", "tcp"),
-                "network": parsed.get("network", "tcp"),
+                "network": parsed.get("network", parsed.get("transport", "tcp")),
                 "security": parsed.get("security", ""),
-                "address": parsed.get("address") or parsed.get("server", ""),
-                "port": parsed.get("port"),
-                "link": link,
+                "address": server_address,
+                "port": server_port,
+                "link": link or "",
                 "outbound": outbound
             }]
 
         except Exception:
-            app.logger.exception("Could not load account VPN configuration.")
+            app.logger.exception(
+                "Could not load account VPN configuration for account %s.",
+                row["id"]
+            )
             return []
 
     def session_payload(conn, row):
@@ -424,6 +550,10 @@ def register_client_api(
                 "name": row["visible_name"] or row["username"]
             }
         }
+
+    # ---------------------------------------------------------
+    # SESSIONS AND AUTHENTICATION
+    # ---------------------------------------------------------
 
     def create_session(conn, account, device):
         token = secrets.token_urlsafe(48)
@@ -524,6 +654,10 @@ def register_client_api(
 
         return row, token
 
+    # ---------------------------------------------------------
+    # PUBLIC CLIENT ROUTES
+    # ---------------------------------------------------------
+
     @bp.route("/api/client/ping", methods=["GET"])
     def client_ping():
         return jsonify({
@@ -599,7 +733,11 @@ def register_client_api(
                 try:
                     register_device(conn, row, device)
                 except ValueError as exc:
-                    return error(str(exc), 403, "device_registration_failed")
+                    return error(
+                        str(exc),
+                        403,
+                        "device_registration_failed"
+                    )
 
                 token = create_session(conn, row, device)
 
@@ -669,7 +807,11 @@ def register_client_api(
                 try:
                     register_device(conn, row, device)
                 except ValueError as exc:
-                    return error(str(exc), 403, "device_limit")
+                    return error(
+                        str(exc),
+                        403,
+                        "device_limit"
+                    )
 
                 token = create_session(conn, row, device)
 
@@ -682,6 +824,10 @@ def register_client_api(
         except Exception:
             app.logger.exception("Client login failed.")
             return error("Login failed. Please try again.", 500)
+
+    # ---------------------------------------------------------
+    # AUTHENTICATED CLIENT ROUTES
+    # ---------------------------------------------------------
 
     @bp.route("/api/client/session", methods=["GET"])
     def client_session():
@@ -757,13 +903,13 @@ def register_client_api(
                 if not row:
                     return error("Authentication required.", 401)
 
+                status = account_status(row)
+
                 return jsonify({
                     "success": True,
-                    "can_connect": account_status(row) == "active",
+                    "can_connect": status == "active",
                     "blocked_reason": (
-                        None
-                        if account_status(row) == "active"
-                        else account_status(row)
+                        None if status == "active" else status
                     ),
                     "profile": profile_data(conn, row)
                 })
