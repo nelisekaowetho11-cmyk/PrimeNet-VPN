@@ -522,68 +522,36 @@ def save_account(method):
                 raise ValueError("Paste a VPN account link.")
             config = decode_config(link)
         elif method == "Manually":
-            protocol = str(request.form.get("protocol", "VLESS")).upper().strip()
-            if protocol not in ("VLESS", "VMESS", "TROJAN", "SHADOWSOCKS"):
-                raise ValueError("Choose VLESS, VMess, Trojan or Shadowsocks.")
+            protocol = request.form.get("protocol", "").upper()
+            if protocol not in ("VLESS", "TROJAN"):
+                raise ValueError("Manual creation supports VLESS and Trojan only.")
             server = request.form.get("server", "").strip()
             try:
                 port = int(request.form.get("port", ""))
             except (TypeError, ValueError):
                 raise ValueError("Enter a valid server port.")
-            secret = request.form.get("secret", "").strip()
-            if not secret:
-                secret = request.form.get("uuid", "").strip()
+            secret = request.form.get("uuid", "").strip()
+            sni = request.form.get("sni", "").strip()
+            proxy_address = normalize_proxy(request.form.get("proxy", ""))
+            payload = request.form.get("payload", "").strip()
             if not server or not secret:
                 raise ValueError("Target Server and UUID/password are required.")
             if not 1 <= port <= 65535:
                 raise ValueError("Server port must be between 1 and 65535.")
-            payload = request.form.get("payload", "").strip()
             if len(payload) > 5000:
                 raise ValueError("Payload is too long.")
-            raw_proxy = request.form.get("proxy_address", "").strip()
-            # Backward compatibility with the previous single Proxy field.
-            if not raw_proxy:
-                raw_proxy = request.form.get("proxy", "").strip()
-            # An enabled-but-empty optional proxy is treated as disabled.
-            # This prevents an unused proxy setting from blocking account/trial creation.
-            proxy_address = normalize_proxy(raw_proxy) if raw_proxy else ""
-            proxy_enabled = bool(proxy_address)
-            try:
-                proxy_port = int(request.form.get("proxy_port", "8080") or 8080)
-            except (TypeError, ValueError):
-                raise ValueError("Enter a valid proxy port.")
-            if not 1 <= proxy_port <= 65535:
-                raise ValueError("Proxy port must be between 1 and 65535.")
-            alpn = request.form.get("alpn", "").strip()
             config = make_config({
                 "protocol": protocol, "server": server, "port": port,
-                "secret": secret,
-                "transport": request.form.get("transport", "tcp").lower(),
-                "security": request.form.get("security", "none").lower(),
-                "sni": request.form.get("sni", "").strip(),
-                "path": request.form.get("path", "").strip(),
-                "host": request.form.get("host", "").strip(),
-                "flow": request.form.get("flow", "").strip(),
-                "public_key": request.form.get("public_key", "").strip(),
-                "short_id": request.form.get("short_id", "").strip(),
-                "fingerprint": request.form.get("fingerprint", "").strip(),
-                "alpn": alpn,
-                "service_name": request.form.get("service_name", "").strip(),
-                "spider_x": request.form.get("spider_x", "").strip(),
-                "method": request.form.get("method", "").strip(),
-                "alter_id": request.form.get("alter_id", "0"),
-                "encryption": request.form.get("encryption", "auto").strip(),
-                "proxy": bool(proxy_enabled),
-                "proxy_port": proxy_port,
-                "proxy_username": request.form.get("proxy_username", "").strip(),
-                "proxy_password": request.form.get("proxy_password", ""),
-                "payload": payload,
-                "mux": request.form.get("mux") == "on",
+                "secret": secret, "transport": "tcp",
+                "security": "tls" if sni else "none", "sni": sni,
+                "path": "", "host": "", "flow": "", "public_key": "",
+                "short_id": "", "fingerprint": "", "alpn": "",
+                "service_name": "", "method": "", "proxy": bool(proxy_address),
+                "proxy_port": 8080, "mux": request.form.get("mux") == "on",
             })
             config.update({
-                "proxy_address": proxy_address,
-                "payload": payload,
-                "credential_field": "password" if protocol in ("TROJAN", "SHADOWSOCKS") else "uuid",
+                "proxy_address": proxy_address, "payload": payload,
+                "credential_field": "password" if protocol == "TROJAN" else "uuid",
             })
         elif method == "Format JSON":
             raw = request.form.get("config_json", "").strip()
@@ -844,25 +812,18 @@ def create_clipboard():
 
 
 MANUAL_TEMPLATE = r"""
-<h1>Create Account (Manually)</h1><p class="muted">Create VLESS, VMess, Trojan or Shadowsocks accounts. VPN settings are stored in the panel.</p>
+<h1>Create Account (Manually)</h1><p class="muted">Manual creation supports VLESS and Trojan only.</p>
 <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-<h2>Protocol</h2>
-<select name="protocol" id="protocol" onchange="updateManualFields()">
-<option value="VLESS">VLESS</option><option value="VMESS">VMess</option><option value="TROJAN">Trojan</option><option value="SHADOWSOCKS">Shadowsocks</option>
-</select>
-<h2>Server Configuration</h2>
-<label>Target Server</label><input name="server" required placeholder="server.example.com">
+<h2>Protocol</h2><input type="hidden" name="protocol" id="protocol" value="VLESS">
+<div class="protocol-picker"><button type="button" id="vlessButton" class="selected" onclick="chooseProtocol('VLESS')">VLESS</button><button type="button" id="trojanButton" onclick="chooseProtocol('TROJAN')">TROJAN</button></div>
+<h2>Server Configuration</h2><label>Target Server</label><input name="server" required placeholder="server.example.com">
 <label>Port</label><input type="number" name="port" required min="1" max="65535" placeholder="443">
-<label id="secretLabel">UUID / Password</label><input name="secret" required placeholder="UUID or password">
-<div id="vmessFields" style="display:none"><label>Alter ID</label><input type="number" name="alter_id" min="0" value="0"><label>VMess encryption</label><select name="encryption"><option value="auto">auto</option><option value="none">none</option><option value="zero">zero</option></select></div>
-<div id="ssFields" style="display:none"><label>Shadowsocks method</label><select name="method"><option value="aes-128-gcm">aes-128-gcm</option><option value="aes-256-gcm">aes-256-gcm</option><option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option><option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option><option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option></select></div>
-<label>Transport</label><select name="transport" id="transport" onchange="updateTransportFields()"><option value="tcp">TCP</option><option value="ws">WebSocket</option><option value="grpc">gRPC</option><option value="httpupgrade">HTTPUpgrade</option></select>
-<div id="transportFields"></div>
-<label>Security</label><select name="security" id="security" onchange="updateSecurityFields()"><option value="none">None</option><option value="tls">TLS</option><option value="reality">REALITY</option></select>
-<div id="securityFields"></div>
-<label style="display:flex;align-items:center;gap:10px"><input type="checkbox" name="proxy_enabled" id="proxyEnabled" onchange="toggleProxyFields()" style="width:auto;margin:0"> Enable optional upstream proxy</label>
-<div id="proxyFields" style="display:none"><label>Proxy address</label><input name="proxy_address" placeholder="proxy.example.com"><label>Proxy port</label><input type="number" name="proxy_port" min="1" max="65535" value="8080"><label>Proxy username (optional)</label><input name="proxy_username"><label>Proxy password (optional)</label><input type="password" name="proxy_password"><label>Custom HTTP payload (optional)</label><textarea name="payload" rows="4" placeholder="Optional HTTP CONNECT payload"></textarea></div>
+<label>UUID</label><input name="uuid" required placeholder="VLESS UUID or Trojan password">
+<label>Server Name Indication</label><input name="sni" placeholder="example.com">
+<label>Proxy (port 8080)</label><input name="proxy" required placeholder="proxy.example.com:8080">
+<label>Payload</label><textarea name="payload" placeholder="Paste payload here"></textarea>
 <label style="display:flex;align-items:center;gap:10px"><input type="checkbox" name="mux" style="width:auto;margin:0"> Enable MUX</label>
+<div class="notice">Proxy is saved with port 8080. If only a hostname is entered, :8080 is added. For Trojan, enter its password in the UUID field.</div>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
 <label>Customer Device ID (optional)</label><input name="device_id"><label>Device Name (optional)</label><input name="device_name">
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
@@ -870,13 +831,7 @@ MANUAL_TEMPLATE = r"""
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <button>ACTIVATE ACCOUNT</button></form></div>
-<script>
-function updateManualFields(){const p=document.getElementById('protocol').value;document.getElementById('vmessFields').style.display=p==='VMESS'?'block':'none';document.getElementById('ssFields').style.display=p==='SHADOWSOCKS'?'block':'none';document.getElementById('secretLabel').textContent=p==='VLESS'||p==='VMESS'?'UUID':'Password';}
-function updateTransportFields(){const t=document.getElementById('transport').value;let h='';if(t==='ws'||t==='httpupgrade'){h+='<label>Path</label><input name="path" placeholder="/"><label>Host header</label><input name="host" placeholder="example.com">';}else if(t==='grpc'){h+='<label>gRPC service name</label><input name="service_name" placeholder="grpc-service">';}document.getElementById('transportFields').innerHTML=h;}
-function updateSecurityFields(){const s=document.getElementById('security').value;let h='';if(s==='tls'||s==='reality'){h+='<label>SNI / Server name</label><input name="sni" placeholder="example.com"><label>TLS fingerprint</label><input name="fingerprint" placeholder="chrome"><label>ALPN (comma separated)</label><input name="alpn" placeholder="h2,http/1.1">';}if(s==='reality'){h+='<label>REALITY public key</label><input name="public_key"><label>REALITY short ID</label><input name="short_id"><label>SpiderX</label><input name="spider_x" placeholder="/">';}document.getElementById('securityFields').innerHTML=h;}
-function toggleProxyFields(){document.getElementById('proxyFields').style.display=document.getElementById('proxyEnabled').checked?'block':'none';}
-updateManualFields();updateTransportFields();updateSecurityFields();toggleProxyFields();
-</script>
+<script>function chooseProtocol(v){document.getElementById('protocol').value=v;document.getElementById('vlessButton').classList.toggle('selected',v==='VLESS');document.getElementById('trojanButton').classList.toggle('selected',v==='TROJAN')}</script>
 """
 
 
