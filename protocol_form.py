@@ -1,236 +1,154 @@
-
 PROTOCOL_FORM = r"""
 <div class="card">
   <h2>Server Configuration</h2>
 
   <label>Profile name</label>
-  <input name="profile_name" placeholder="Prime Server" required>
+  <input name="profile_name" placeholder="My PrimeNet server">
 
   <label>Protocol</label>
   <select name="protocol" id="proto" onchange="buildFields()" required>
     <option value="VLESS">VLESS</option>
+    <option value="VMESS">VMess</option>
     <option value="TROJAN">Trojan</option>
     <option value="SHADOWSOCKS">Shadowsocks</option>
-    <option value="VMESS">VMess</option>
   </select>
 
   <label>Server address</label>
-  <input name="server" required placeholder="Server domain or IP">
+  <input name="server" placeholder="server.example.com" required>
 
-  <label>Port</label>
+  <label>Server port</label>
   <input name="port" type="number" min="1" max="65535"
-         required placeholder="443">
+         placeholder="443" required>
 
-  <div id="protocolfields"></div>
+  <div id="credentialFields"></div>
 
-  <div id="networkBlock">
-    <label>Network</label>
-    <select name="transport" id="transport" onchange="buildFields()">
-      <option value="tcp">TCP</option>
-      <option value="ws">WebSocket</option>
-      <option value="grpc">gRPC</option>
-      <option value="httpupgrade">HTTPUpgrade</option>
-    </select>
-    <div id="transportfields"></div>
-  </div>
-
-  <div id="securityBlock">
-    <label>Security</label>
-    <select name="security" id="security" onchange="buildFields()">
-      <option value="none">None</option>
-      <option value="tls">TLS</option>
-      <option value="reality">REALITY</option>
-    </select>
-    <div id="securityfields"></div>
-  </div>
-
-  <hr>
-
-  <h3>Proxy Configuration</h3>
-
-  <label>Use proxy</label>
-  <select name="proxy" id="proxy" onchange="toggleProxyFields()">
-    <option value="false">No</option>
-    <option value="true">Yes</option>
+  <label>Transport</label>
+  <select name="transport" id="transport" onchange="buildFields()">
+    <option value="tcp">TCP</option>
+    <option value="ws">WebSocket</option>
+    <option value="grpc">gRPC</option>
+    <option value="httpupgrade">HTTPUpgrade</option>
   </select>
 
-  <div id="proxyfields" style="display:none">
+  <div id="transportFields"></div>
+
+  <label>Security</label>
+  <select name="security" id="security" onchange="buildFields()">
+    <option value="none">None</option>
+    <option value="tls">TLS</option>
+    <option value="reality">REALITY</option>
+  </select>
+
+  <div id="securityFields"></div>
+
+  <label>
+    <input type="checkbox" name="proxy" id="proxyEnabled"
+           onchange="toggleProxyFields()">
+    Enable upstream proxy
+  </label>
+
+  <div id="proxyFields" style="display:none">
     <label>Proxy address</label>
-    <input name="proxy_address" id="proxy_address"
-           placeholder="http://proxy.example.com:8080">
+    <input name="proxy_address" placeholder="proxy.example.com">
 
-    <label>Proxy port (optional if included in address)</label>
-    <input name="proxy_port" id="proxy_port" type="number"
-           min="1" max="65535" placeholder="8080">
+    <label>Proxy port</label>
+    <input name="proxy_port" type="number" min="1" max="65535"
+           value="8080">
 
-    <label>Custom payload</label>
-    <textarea name="payload" rows="6"
-      placeholder="CONNECT [host_port] HTTP/1.1[crlf]Host: example.com[crlf][crlf]"
-      style="width:100%;box-sizing:border-box"></textarea>
+    <label>Proxy username (optional)</label>
+    <input name="proxy_username">
 
-    <p class="help">
-      Supported proxy schemes: http://, https:// and socks5://.
-      Enter the proxy address supplied by your provider.
-      A port may be included in the address or entered separately.
-      Use [crlf] for line breaks in custom payloads.
-    </p>
+    <label>Proxy password (optional)</label>
+    <input name="proxy_password" type="password">
+
+    <label>Custom HTTP payload (optional)</label>
+    <textarea name="payload" rows="5"
+      placeholder="CONNECT [host_port] HTTP/1.1&#10;Host: [host_port]"></textarea>
   </div>
 </div>
 
 <script>
-function inputField(label, name, placeholder="", type="text"){
-  return `<label>${label}</label>
-          <input name="${name}" type="${type}"
-                 placeholder="${placeholder}">`;
+function field(label, name, placeholder, type="text") {
+  return `
+    <label>${label}</label>
+    <input name="${name}" type="${type}" placeholder="${placeholder}">
+  `;
 }
 
-function selectField(label, name, items){
-  return `<label>${label}</label>
-          <select name="${name}">
-            ${items.map(x =>
-              `<option value="${x.value}">${x.label}</option>`
-            ).join("")}
-          </select>`;
+function buildFields() {
+  const protocol = document.getElementById("proto").value;
+  const transport = document.getElementById("transport").value;
+  const security = document.getElementById("security").value;
+
+  let credentials = "";
+
+  if (protocol === "VLESS") {
+    credentials += field("UUID", "secret", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
+    credentials += field("Flow (optional)", "flow", "xtls-rprx-vision");
+  } else if (protocol === "VMESS") {
+    credentials += field("UUID", "secret", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
+    credentials += field("Alter ID", "alter_id", "0", "number");
+    credentials += `
+      <label>VMess encryption</label>
+      <select name="encryption">
+        <option value="auto">auto</option>
+        <option value="none">none</option>
+        <option value="zero">zero</option>
+      </select>`;
+  } else if (protocol === "TROJAN") {
+    credentials += field("Password", "secret", "Trojan password");
+  } else if (protocol === "SHADOWSOCKS") {
+    credentials += field("Password", "secret", "Shadowsocks password");
+    credentials += `
+      <label>Encryption method</label>
+      <select name="method">
+        <option value="aes-128-gcm">aes-128-gcm</option>
+        <option value="aes-256-gcm">aes-256-gcm</option>
+        <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
+        <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
+        <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
+      </select>`;
+  }
+
+  document.getElementById("credentialFields").innerHTML = credentials;
+
+  let transportHtml = "";
+
+  if (transport === "ws" || transport === "httpupgrade") {
+    transportHtml += field("Path", "path", "/");
+    transportHtml += field("Host header", "host", "example.com");
+  } else if (transport === "grpc") {
+    transportHtml += field("gRPC service name", "service_name", "grpc-service");
+  }
+
+  document.getElementById("transportFields").innerHTML = transportHtml;
+
+  let securityHtml = "";
+
+  if (security === "tls" || security === "reality") {
+    securityHtml += field("SNI / Server name", "sni", "example.com");
+    securityHtml += field("TLS fingerprint", "fingerprint", "chrome");
+    securityHtml += field("ALPN (comma separated)", "alpn", "h2,http/1.1");
+  }
+
+  if (security === "reality") {
+    securityHtml += field("REALITY public key", "public_key", "Public key");
+    securityHtml += field("REALITY short ID", "short_id", "Short ID");
+    securityHtml += field("SpiderX", "spider_x", "/");
+  }
+
+  document.getElementById("securityFields").innerHTML = securityHtml;
 }
 
-function buildFields(){
-  const p = document.getElementById("proto").value;
-  const t = document.getElementById("transport").value;
-  const s = document.getElementById("security").value;
-
-  let pf = "";
-  let tf = "";
-  let sf = "";
-
-  if(p === "VLESS"){
-    pf += inputField("UUID", "secret", "VLESS UUID");
-    pf += inputField("Flow (optional)", "flow", "e.g. xtls-rprx-vision");
-  } else if(p === "TROJAN"){
-    pf += inputField("Trojan password", "secret", "Password", "password");
-  } else if(p === "VMESS"){
-    pf += inputField("UUID", "secret", "VMess UUID");
-
-    pf += selectField("Alter ID", "alterid", [
-      {value:"0", label:"0"},
-      {value:"1", label:"1"},
-      {value:"16", label:"16"},
-      {value:"32", label:"32"}
-    ]);
-
-    pf += selectField("Encryption", "encryption", [
-      {value:"auto", label:"auto"},
-      {value:"none", label:"none"},
-      {value:"zero", label:"zero"}
-    ]);
-  } else if(p === "SHADOWSOCKS"){
-    pf += selectField("Encryption method", "method", [
-      {value:"aes-128-gcm", label:"aes-128-gcm"},
-      {value:"aes-256-gcm", label:"aes-256-gcm"},
-      {value:"chacha20-ietf-poly1305",
-       label:"chacha20-ietf-poly1305"},
-      {value:"2022-blake3-aes-128-gcm",
-       label:"2022-blake3-aes-128-gcm"},
-      {value:"2022-blake3-aes-256-gcm",
-       label:"2022-blake3-aes-256-gcm"}
-    ]);
-
-    pf += inputField(
-      "Shadowsocks password", "secret", "Password", "password"
-    );
-  }
-
-  if(["ws", "httpupgrade"].includes(t)){
-    tf += inputField("Path", "path", "/");
-    tf += inputField("Host header (optional)", "host", "Host name");
-  } else if(t === "grpc"){
-    tf += inputField("gRPC service name", "service_name", "Service name");
-
-    tf += selectField("gRPC mode", "grpc_mode", [
-      {value:"gun", label:"gun"},
-      {value:"multi", label:"multi"}
-    ]);
-  } else if(t === "tcp"){
-    tf += selectField("TCP header type", "header_type", [
-      {value:"none", label:"none"},
-      {value:"http", label:"http"}
-    ]);
-  }
-
-  if(s === "tls"){
-    sf += inputField("Server name (SNI)", "sni", "example.com");
-    sf += inputField("TLS fingerprint (optional)", "fingerprint", "chrome");
-    sf += inputField("ALPN (optional)", "alpn", "h2,http/1.1");
-  } else if(s === "reality"){
-    sf += inputField("Server name (SNI)", "sni", "example.com");
-    sf += inputField("REALITY public key", "public_key", "Public key");
-    sf += inputField("REALITY short ID", "short_id", "Short ID");
-    sf += inputField("Fingerprint", "fingerprint", "chrome");
-    sf += inputField("SpiderX (optional)", "spider_x", "/");
-  }
-
-  const isShadowsocks = p === "SHADOWSOCKS";
-
-  document.getElementById("networkBlock").style.display =
-    isShadowsocks ? "none" : "block";
-
-  document.getElementById("securityBlock").style.display =
-    isShadowsocks ? "none" : "block";
-
-  document.getElementById("protocolfields").innerHTML = pf;
-  document.getElementById("transportfields").innerHTML = tf;
-  document.getElementById("securityfields").innerHTML = sf;
-
-  if(isShadowsocks){
-    document.getElementById("transport").value = "tcp";
-    document.getElementById("security").value = "none";
-  }
+function toggleProxyFields() {
+  const enabled = document.getElementById("proxyEnabled").checked;
+  document.getElementById("proxyFields").style.display =
+    enabled ? "block" : "none";
 }
 
-function toggleProxyFields(){
-  const enabled =
-    document.getElementById("proxy").value === "true";
-
-  const fields = document.getElementById("proxyfields");
-  const address = document.getElementById("proxy_address");
-  const port = document.getElementById("proxy_port");
-
-  fields.style.display = enabled ? "block" : "none";
-
-  address.required = enabled;
-
-  if(!enabled){
-    address.setCustomValidity("");
-  }
-}
-
-document.addEventListener("submit", function(event){
-  const proxy = document.getElementById("proxy");
-
-  if(!proxy || proxy.value !== "true") return;
-
-  const address = document.getElementById("proxy_address");
-  const value = address.value.trim();
-
-  if(!value){
-    event.preventDefault();
-    address.setCustomValidity(
-      "Enter a proxy address or select No under Use proxy."
-    );
-    address.reportValidity();
-    address.focus();
-    return;
-  }
-
-  address.setCustomValidity("");
-}, true);
-
-document.addEventListener("input", function(event){
-  if(event.target && event.target.id === "proxy_address"){
-    event.target.setCustomValidity("");
-  }
+document.addEventListener("DOMContentLoaded", function() {
+  buildFields();
+  toggleProxyFields();
 });
-
-buildFields();
-toggleProxyFields();
 </script>
 """
