@@ -21,7 +21,7 @@ def register_client_api(
         return datetime.now(timezone.utc).isoformat()
 
     def error(message, status=400, code=None, **extra):
-        result = {"error": message}
+        result = {"error": message, "success": False}
         if code:
             result["code"] = code
         result.update(extra)
@@ -39,7 +39,6 @@ def register_client_api(
         device_id = normalize_device_id(
             request.headers.get("X-Device-Id")
         )
-
         return {
             "device_id": device_id,
             "name": (
@@ -73,26 +72,18 @@ def register_client_api(
         if expires:
             try:
                 expiry_date = date.fromisoformat(str(expires)[:10])
-
                 if expiry_date < date.today():
                     execute(
                         conn,
-                        """
-                        UPDATE accounts
-                        SET status = 'expired'
-                        WHERE id = ?
-                        """,
+                        "UPDATE accounts SET status = 'expired' WHERE id = ?",
                         (row["id"],)
                     )
-
                     execute(
                         conn,
                         "DELETE FROM client_sessions WHERE account_id = ?",
                         (row["id"],)
                     )
-
                     row = account_by_id(conn, row["id"])
-
             except (ValueError, TypeError):
                 pass
 
@@ -136,17 +127,12 @@ def register_client_api(
             (account_id,)
         ).fetchall()
 
-        result = []
-
-        for row in rows:
-            result.append({
-                "device_id": row["device_id"],
-                "name": row["device_name"] or row["name"] or "Android device",
-                "created_at": row["created_at"],
-                "last_seen": row["last_seen"]
-            })
-
-        return result
+        return [{
+            "device_id": row["device_id"],
+            "name": row["device_name"] or row["name"] or "Android device",
+            "created_at": row["created_at"],
+            "last_seen": row["last_seen"]
+        } for row in rows]
 
     def device_count(conn, account_id):
         row = execute(
@@ -158,7 +144,6 @@ def register_client_api(
             """,
             (account_id,)
         ).fetchone()
-
         return int(row["total"] or 0)
 
     def register_device(conn, account, device):
@@ -172,10 +157,8 @@ def register_client_api(
         existing = execute(
             conn,
             """
-            SELECT account_id
-            FROM client_devices
-            WHERE device_id = ?
-            LIMIT 1
+            SELECT account_id FROM client_devices
+            WHERE device_id = ? LIMIT 1
             """,
             (device_id,)
         ).fetchone()
@@ -188,11 +171,8 @@ def register_client_api(
         legacy = execute(
             conn,
             """
-            SELECT id
-            FROM accounts
-            WHERE device_id = ?
-              AND id != ?
-            LIMIT 1
+            SELECT id FROM accounts
+            WHERE device_id = ? AND id != ? LIMIT 1
             """,
             (device_id, account_id)
         ).fetchone()
@@ -205,10 +185,8 @@ def register_client_api(
         registered = execute(
             conn,
             """
-            SELECT id
-            FROM client_devices
-            WHERE account_id = ? AND device_id = ?
-            LIMIT 1
+            SELECT id FROM client_devices
+            WHERE account_id = ? AND device_id = ? LIMIT 1
             """,
             (account_id, device_id)
         ).fetchone()
@@ -228,22 +206,14 @@ def register_client_api(
                 """
                 INSERT INTO client_devices
                 (
-                    account_id,
-                    device_id,
-                    name,
-                    device_name,
-                    created_at,
-                    last_seen
+                    account_id, device_id, name, device_name,
+                    created_at, last_seen
                 )
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    account_id,
-                    device_id,
-                    device_name,
-                    device_name,
-                    timestamp,
-                    timestamp
+                    account_id, device_id, device_name,
+                    device_name, timestamp, timestamp
                 )
             )
         else:
@@ -251,17 +221,12 @@ def register_client_api(
                 conn,
                 """
                 UPDATE client_devices
-                SET name = ?,
-                    device_name = ?,
-                    last_seen = ?
+                SET name = ?, device_name = ?, last_seen = ?
                 WHERE account_id = ? AND device_id = ?
                 """,
                 (
-                    device_name,
-                    device_name,
-                    timestamp,
-                    account_id,
-                    device_id
+                    device_name, device_name, timestamp,
+                    account_id, device_id
                 )
             )
 
@@ -274,19 +239,13 @@ def register_client_api(
                 device_activated_at = COALESCE(device_activated_at, ?)
             WHERE id = ?
             """,
-            (
-                device_id,
-                device_name,
-                timestamp,
-                account_id
-            )
+            (device_id, device_name, timestamp, account_id)
         )
 
     def profile_data(conn, row):
         quota = int(row["quota_bytes"] or 0)
         used = int(row["traffic_used_bytes"] or 0)
         left = max(0, quota - used) if quota > 0 else 0
-
         unlimited = quota <= 0
         status = account_status(row)
 
@@ -299,7 +258,7 @@ def register_client_api(
                     date.fromisoformat(str(expires)[:10]) - date.today()
                 ).days
             except (ValueError, TypeError):
-                days_left = None
+                pass
 
         devices = device_list(conn, row["id"])
 
@@ -340,29 +299,15 @@ def register_client_api(
     # ---------------------------------------------------------
 
     def normalize_saved_config(saved):
-        """
-        Accept either:
-        1. A structured configuration dictionary saved by the panel.
-        2. A supported VPN URI saved by the clipboard/import method.
-
-        Structured configurations are kept as dictionaries so additional
-        fields such as proxy_address and payload are not discarded.
-        """
-
         if isinstance(saved, str):
             value = saved.strip()
 
             if value.startswith((
-                "vless://",
-                "vmess://",
-                "trojan://",
-                "ss://"
+                "vless://", "vmess://", "trojan://", "ss://"
             )):
                 parsed = decode_config(value)
-
                 if not isinstance(parsed, dict):
                     raise ValueError("Could not decode the VPN link.")
-
                 return parsed, value
 
             try:
@@ -381,47 +326,31 @@ def register_client_api(
         if isinstance(saved.get("config"), dict):
             saved = saved["config"]
 
-        # Legacy configurations may contain a VPN link inside a field.
-        saved_link = (
-            saved.get("link")
-            or saved.get("url")
-        )
+        saved_link = saved.get("link") or saved.get("url")
 
         if (
             isinstance(saved_link, str)
             and saved_link.strip().startswith((
-                "vless://",
-                "vmess://",
-                "trojan://",
-                "ss://"
+                "vless://", "vmess://", "trojan://", "ss://"
             ))
         ):
             parsed = decode_config(saved_link.strip())
-
             if not isinstance(parsed, dict):
                 raise ValueError("Could not decode the saved VPN link.")
-
-            # Preserve panel fields which are not part of the URI.
             parsed = {**parsed, **saved}
             return parsed, saved_link.strip()
 
-        # Normalize the structured configuration.
         normalized = make_config(saved)
 
         if isinstance(normalized, str):
             value = normalized.strip()
 
             if value.startswith((
-                "vless://",
-                "vmess://",
-                "trojan://",
-                "ss://"
+                "vless://", "vmess://", "trojan://", "ss://"
             )):
                 parsed = decode_config(value)
-
                 if not isinstance(parsed, dict):
                     raise ValueError("Could not decode normalized VPN link.")
-
                 parsed = {**parsed, **saved}
                 return parsed, value
 
@@ -430,17 +359,11 @@ def register_client_api(
         if not isinstance(normalized, dict):
             raise ValueError("Configuration normalization failed.")
 
-        # Keep all original panel fields, including proxy and payload.
         parsed = {**saved, **normalized}
 
-        # Restore extra fields if make_config does not recognize them.
         for field in (
-            "proxy_address",
-            "payload",
-            "credential_field",
-            "proxy",
-            "proxy_port",
-            "mux"
+            "proxy_address", "payload", "credential_field",
+            "proxy", "proxy_port", "mux"
         ):
             if field in saved:
                 parsed[field] = saved[field]
@@ -452,8 +375,7 @@ def register_client_api(
 
         if not raw_config:
             app.logger.warning(
-                "Account %s has no saved VPN configuration.",
-                row["id"]
+                "Account %s has no saved VPN configuration.", row["id"]
             )
             return []
 
@@ -467,20 +389,13 @@ def register_client_api(
             parsed, link = normalize_saved_config(saved)
 
             protocol = str(
-                parsed.get("protocol")
-                or row["protocol"]
-                or "unknown"
+                parsed.get("protocol") or row["protocol"] or "unknown"
             ).upper()
 
             if protocol not in (
-                "VLESS",
-                "VMESS",
-                "TROJAN",
-                "SHADOWSOCKS"
+                "VLESS", "VMESS", "TROJAN", "SHADOWSOCKS"
             ):
-                raise ValueError(
-                    "Unsupported VPN protocol: " + protocol
-                )
+                raise ValueError("Unsupported VPN protocol: " + protocol)
 
             server_address = (
                 parsed.get("server")
@@ -488,7 +403,6 @@ def register_client_api(
                 or parsed.get("add")
                 or ""
             )
-
             server_port = parsed.get("port")
 
             if not server_address or not server_port:
@@ -501,8 +415,6 @@ def register_client_api(
                     "The VPN outbound builder is not configured."
                 )
 
-            # Pass the complete structured configuration to the builder.
-            # Do not turn it into a URI and decode it again.
             outbound = build_outbound(parsed, int(row["id"]))
 
             if not isinstance(outbound, dict) or not outbound:
@@ -518,7 +430,9 @@ def register_client_api(
                 "name": "Prime Server",
                 "protocol": protocol,
                 "transport": parsed.get("transport", "tcp"),
-                "network": parsed.get("network", parsed.get("transport", "tcp")),
+                "network": parsed.get(
+                    "network", parsed.get("transport", "tcp")
+                ),
                 "security": parsed.get("security", ""),
                 "address": server_address,
                 "port": server_port,
@@ -542,9 +456,7 @@ def register_client_api(
             "profile": profile_data(conn, row),
             "servers": server_data(row) if status == "active" else [],
             "brand": "PrimeNet VPN",
-            "blocked_reason": (
-                None if status == "active" else status
-            ),
+            "blocked_reason": None if status == "active" else status,
             "you": {
                 "id": row["id"],
                 "name": row["visible_name"] or row["username"]
@@ -564,20 +476,13 @@ def register_client_api(
             """
             INSERT INTO client_sessions
             (
-                account_id,
-                session_token,
-                device_id,
-                created_at,
-                last_seen
+                account_id, session_token, device_id, created_at, last_seen
             )
             VALUES (?, ?, ?, ?, ?)
             """,
             (
-                account["id"],
-                token,
-                device["device_id"],
-                timestamp,
-                timestamp
+                account["id"], token, device["device_id"],
+                timestamp, timestamp
             )
         )
 
@@ -585,25 +490,20 @@ def register_client_api(
 
     def bearer_token():
         header = request.headers.get("Authorization", "").strip()
-
         if header.lower().startswith("bearer "):
             return header[7:].strip()
-
         return None
 
     def authenticated(conn):
         token = bearer_token()
-
         if not token:
             return None, None
 
         session = execute(
             conn,
             """
-            SELECT *
-            FROM client_sessions
-            WHERE session_token = ?
-            LIMIT 1
+            SELECT * FROM client_sessions
+            WHERE session_token = ? LIMIT 1
             """,
             (token,)
         ).fetchone()
@@ -639,11 +539,7 @@ def register_client_api(
 
         execute(
             conn,
-            """
-            UPDATE client_sessions
-            SET last_seen = ?
-            WHERE id = ?
-            """,
+            "UPDATE client_sessions SET last_seen = ? WHERE id = ?",
             (now(), session["id"])
         )
 
@@ -655,7 +551,7 @@ def register_client_api(
         return row, token
 
     # ---------------------------------------------------------
-    # PUBLIC CLIENT ROUTES
+    # PUBLIC ROUTES
     # ---------------------------------------------------------
 
     @bp.route("/api/client/ping", methods=["GET"])
@@ -675,8 +571,7 @@ def register_client_api(
         ).strip().upper()
 
         device_id = normalize_device_id(
-            data.get("device_id")
-            or request.headers.get("X-Device-Id")
+            data.get("device_id") or request.headers.get("X-Device-Id")
         )
 
         device_name = str(
@@ -687,7 +582,6 @@ def register_client_api(
 
         if not trial_code:
             return error("Enter your trial code.")
-
         if not device_id:
             return error("Device ID is required.")
 
@@ -705,20 +599,14 @@ def register_client_api(
                 row = execute(
                     conn,
                     """
-                    SELECT *
-                    FROM accounts
-                    WHERE UPPER(TRIM(trial_code)) = ?
-                    LIMIT 1
+                    SELECT * FROM accounts
+                    WHERE UPPER(TRIM(trial_code)) = ? LIMIT 1
                     """,
                     (trial_code,)
                 ).fetchone()
 
                 if not row:
-                    return error(
-                        "Invalid trial code.",
-                        404,
-                        "invalid_trial_code"
-                    )
+                    return error("Invalid trial code.", 404, "invalid_trial_code")
 
                 row = expire_if_needed(conn, row)
                 status = account_status(row)
@@ -733,19 +621,13 @@ def register_client_api(
                 try:
                     register_device(conn, row, device)
                 except ValueError as exc:
-                    return error(
-                        str(exc),
-                        403,
-                        "device_registration_failed"
-                    )
+                    return error(str(exc), 403, "device_registration_failed")
 
                 token = create_session(conn, row, device)
-
                 result = session_payload(conn, row)
                 result["token"] = token
                 result["session_token"] = token
                 result["device_id"] = device_id
-
                 return jsonify(result)
 
         except Exception:
@@ -759,7 +641,6 @@ def register_client_api(
     @bp.route("/api/client/login", methods=["POST"])
     def client_login():
         data = request.get_json(silent=True) or {}
-
         username = str(data.get("username") or "").strip()
         password = str(data.get("password") or "")
 
@@ -767,7 +648,6 @@ def register_client_api(
             return error("Username and password are required.")
 
         device = device_headers()
-
         if not device["device_id"]:
             return error("Device ID is required.")
 
@@ -775,18 +655,12 @@ def register_client_api(
             with database() as conn:
                 row = execute(
                     conn,
-                    """
-                    SELECT *
-                    FROM accounts
-                    WHERE username = ?
-                    LIMIT 1
-                    """,
+                    "SELECT * FROM accounts WHERE username = ? LIMIT 1",
                     (username,)
                 ).fetchone()
 
                 if not row or not verify_password(
-                    password,
-                    row["password_hash"]
+                    password, row["password_hash"]
                 ):
                     return error(
                         "Incorrect username or password.",
@@ -799,26 +673,18 @@ def register_client_api(
 
                 if status != "active":
                     return error(
-                        "Account cannot connect: " + status,
-                        403,
-                        status
+                        "Account cannot connect: " + status, 403, status
                     )
 
                 try:
                     register_device(conn, row, device)
                 except ValueError as exc:
-                    return error(
-                        str(exc),
-                        403,
-                        "device_limit"
-                    )
+                    return error(str(exc), 403, "device_limit")
 
                 token = create_session(conn, row, device)
-
                 result = session_payload(conn, row)
                 result["token"] = token
                 result["session_token"] = token
-
                 return jsonify(result)
 
         except Exception:
@@ -826,7 +692,7 @@ def register_client_api(
             return error("Login failed. Please try again.", 500)
 
     # ---------------------------------------------------------
-    # AUTHENTICATED CLIENT ROUTES
+    # AUTHENTICATED ROUTES
     # ---------------------------------------------------------
 
     @bp.route("/api/client/session", methods=["GET"])
@@ -834,16 +700,13 @@ def register_client_api(
         try:
             with database() as conn:
                 row, token = authenticated(conn)
-
                 if not row:
                     return error(
                         "Session is invalid or expired.",
                         401,
                         "invalid_session"
                     )
-
                 return jsonify(session_payload(conn, row))
-
         except Exception:
             app.logger.exception("Session request failed.")
             return error("Could not load session.", 500)
@@ -853,30 +716,186 @@ def register_client_api(
         try:
             with database() as conn:
                 row, token = authenticated(conn)
-
                 if not row:
                     return error("Authentication required.", 401)
-
                 return jsonify({
                     "success": True,
                     "profile": profile_data(conn, row)
                 })
-
         except Exception:
             app.logger.exception("Profile request failed.")
             return error("Could not load profile.", 500)
 
     @bp.route("/api/client/update", methods=["GET"])
     def client_update():
-        return jsonify({
-            "success": True,
-            "available": False
-        })
+        return jsonify({"success": True, "available": False})
+
+    # ---------------------------------------------------------
+    # CUMULATIVE TRAFFIC REPORTING
+    # ---------------------------------------------------------
+
+    @bp.route("/api/client/usage", methods=["POST"])
+    def client_usage():
+        data = request.get_json(silent=True) or {}
+
+        session_id = str(data.get("session_id") or "").strip()
+        device_id = normalize_device_id(
+            data.get("device_id") or request.headers.get("X-Device-Id")
+        )
+
+        try:
+            upload_total = int(data.get("upload_total", -1))
+            download_total = int(data.get("download_total", -1))
+        except (ValueError, TypeError, OverflowError):
+            return error("Invalid traffic counters.")
+
+        if not session_id or len(session_id) > 160:
+            return error("A valid usage session ID is required.")
+
+        if not device_id:
+            return error("Device ID is required.")
+
+        if upload_total < 0 or download_total < 0:
+            return error("Traffic counters cannot be negative.")
+
+        try:
+            with database() as conn:
+                row, token = authenticated(conn)
+
+                if not row:
+                    return error("Authentication required.", 401)
+
+                session_device = normalize_device_id(
+                    request.headers.get("X-Device-Id")
+                )
+
+                if session_device != device_id:
+                    return error("Device ID does not match.", 403)
+
+                # Each tunnel connection has its own session_id.
+                # Store the last cumulative counters for that connection.
+                execute(
+                    conn,
+                    """
+                    CREATE TABLE IF NOT EXISTS client_usage_counters (
+                        session_id TEXT PRIMARY KEY,
+                        account_id BIGINT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        upload_total BIGINT NOT NULL DEFAULT 0,
+                        download_total BIGINT NOT NULL DEFAULT 0,
+                        updated_at TEXT
+                    )
+                    """
+                )
+
+                previous = execute(
+                    conn,
+                    """
+                    SELECT * FROM client_usage_counters
+                    WHERE session_id = ? LIMIT 1
+                    """,
+                    (session_id,)
+                ).fetchone()
+
+                if previous:
+                    if (
+                        int(previous["account_id"]) != int(row["id"])
+                        or normalize_device_id(previous["device_id"]) != device_id
+                    ):
+                        return error(
+                            "Usage session does not belong to this device.",
+                            403
+                        )
+
+                    old_upload = int(previous["upload_total"] or 0)
+                    old_download = int(previous["download_total"] or 0)
+
+                    # Only count increases. Repeated or older reports
+                    # therefore cannot add the same bytes again.
+                    new_upload = max(old_upload, upload_total)
+                    new_download = max(old_download, download_total)
+
+                    upload_delta = new_upload - old_upload
+                    download_delta = new_download - old_download
+
+                    execute(
+                        conn,
+                        """
+                        UPDATE client_usage_counters
+                        SET upload_total = ?,
+                            download_total = ?,
+                            updated_at = ?
+                        WHERE session_id = ?
+                        """,
+                        (
+                            new_upload,
+                            new_download,
+                            now(),
+                            session_id
+                        )
+                    )
+                else:
+                    upload_delta = upload_total
+                    download_delta = download_total
+
+                    execute(
+                        conn,
+                        """
+                        INSERT INTO client_usage_counters
+                        (
+                            session_id, account_id, device_id,
+                            upload_total, download_total, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            session_id,
+                            row["id"],
+                            device_id,
+                            upload_total,
+                            download_total,
+                            now()
+                        )
+                    )
+
+                added = upload_delta + download_delta
+
+                if added > 0:
+                    execute(
+                        conn,
+                        """
+                        UPDATE accounts
+                        SET traffic_used_bytes =
+                            COALESCE(traffic_used_bytes, 0) + ?
+                        WHERE id = ?
+                        """,
+                        (added, row["id"])
+                    )
+
+                updated = account_by_id(conn, row["id"])
+                status = account_status(updated)
+                quota = int(updated["quota_bytes"] or 0)
+                used = int(updated["traffic_used_bytes"] or 0)
+
+                return jsonify({
+                    "success": True,
+                    "upload_added": upload_delta,
+                    "download_added": download_delta,
+                    "added_bytes": added,
+                    "traffic_used_bytes": used,
+                    "quota_bytes": quota,
+                    "quota_reached": status == "quota_reached",
+                    "can_connect": status == "active",
+                    "profile": profile_data(conn, updated)
+                })
+
+        except Exception:
+            app.logger.exception("Client usage report failed.")
+            return error("Could not record traffic usage.", 500)
 
     @bp.route("/api/client/logout", methods=["POST"])
     def client_logout():
         token = bearer_token()
-
         if not token:
             return jsonify({"success": True})
 
@@ -887,9 +906,7 @@ def register_client_api(
                     "DELETE FROM client_sessions WHERE session_token = ?",
                     (token,)
                 )
-
             return jsonify({"success": True})
-
         except Exception:
             app.logger.exception("Logout failed.")
             return error("Logout failed.", 500)
@@ -899,7 +916,6 @@ def register_client_api(
         try:
             with database() as conn:
                 row, token = authenticated(conn)
-
                 if not row:
                     return error("Authentication required.", 401)
 
@@ -908,12 +924,9 @@ def register_client_api(
                 return jsonify({
                     "success": True,
                     "can_connect": status == "active",
-                    "blocked_reason": (
-                        None if status == "active" else status
-                    ),
+                    "blocked_reason": None if status == "active" else status,
                     "profile": profile_data(conn, row)
                 })
-
         except Exception:
             app.logger.exception("Heartbeat failed.")
             return error("Heartbeat failed.", 500)
@@ -921,10 +934,7 @@ def register_client_api(
     @bp.route("/api/client/devices/release", methods=["POST"])
     def release_device():
         data = request.get_json(silent=True) or {}
-
-        device_id = normalize_device_id(
-            data.get("device_id")
-        )
+        device_id = normalize_device_id(data.get("device_id"))
 
         if not device_id:
             return error("Device ID is required.")
@@ -932,7 +942,6 @@ def register_client_api(
         try:
             with database() as conn:
                 row, token = authenticated(conn)
-
                 if not row:
                     return error("Authentication required.", 401)
 
