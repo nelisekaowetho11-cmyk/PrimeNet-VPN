@@ -547,6 +547,7 @@ def save_account(method):
                 "path": "", "host": "", "flow": "", "public_key": "",
                 "short_id": "", "fingerprint": "", "alpn": "",
                 "service_name": "", "method": "", "proxy": bool(proxy_address),
+                "proxy_address": proxy_address,
                 "proxy_port": 8080, "mux": request.form.get("mux") == "on",
             })
             config.update({
