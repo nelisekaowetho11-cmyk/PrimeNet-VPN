@@ -404,7 +404,8 @@ def parse_json_config(raw_json):
         mux_value = data.get("mux", False)
         if isinstance(mux_value, dict):
             mux_value = mux_value.get("enabled", False)
-        return make_config({
+        normalized = dict(data)
+        normalized.update({
             "protocol": protocol,
             "server": data.get("server") or data.get("address") or data.get("add"),
             "port": data.get("port"),
@@ -419,9 +420,14 @@ def parse_json_config(raw_json):
             "fingerprint": data.get("fingerprint", data.get("fp", "")),
             "alpn": data.get("alpn", ""),
             "service_name": data.get("service_name", data.get("serviceName", "")),
-            "method": data.get("method", ""), "proxy": bool(data.get("proxy", False)),
-            "proxy_port": data.get("proxy_port", 8080), "mux": bool(mux_value),
+            "method": data.get("method", ""), "proxy": data.get("proxy", False),
+            "proxy_address": data.get("proxy_address", ""),
+            "proxy_port": data.get("proxy_port", 8080),
+            "proxy_username": data.get("proxy_username", ""),
+            "proxy_password": data.get("proxy_password", ""),
+            "payload": data.get("payload", ""), "mux": mux_value,
         })
+        return make_config(normalized)
 
     outbounds = data.get("outbounds", [])
     if not isinstance(outbounds, list) or not outbounds:
@@ -1634,6 +1640,9 @@ def client_session():
 
         try:
             config = json.loads(account.get("config_json") or "{}")
+            # Normalize legacy saved profiles without changing any panel form fields.
+            # This also ensures proxy credentials and payload fields reach the client.
+            config = make_config(config)
         except (ValueError, TypeError):
             app.logger.exception("Invalid stored VPN configuration for account %s", account["id"])
             return jsonify({"success": False, "message": "Stored VPN configuration is invalid."}), 500
