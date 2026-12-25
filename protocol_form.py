@@ -48,7 +48,7 @@ PROTOCOL_FORM = r"""
     Enable upstream proxy
   </label>
 
-  <input type="hidden" name="proxy" value="0">
+  <input type="hidden" name="proxy" value="">
 
   <div id="proxyFields" style="display:none">
     <label>Proxy address</label>
