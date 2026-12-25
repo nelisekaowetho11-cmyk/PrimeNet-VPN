@@ -1,3 +1,4 @@
+
 PROTOCOL_FORM = r"""
 <div class="card">
   <h2>Server Configuration</h2>
@@ -43,9 +44,11 @@ PROTOCOL_FORM = r"""
 
   <label>
     <input type="checkbox" name="proxy" id="proxyEnabled"
-           onchange="toggleProxyFields()">
+           value="1" onchange="toggleProxyFields()">
     Enable upstream proxy
   </label>
+
+  <input type="hidden" name="proxy" value="0">
 
   <div id="proxyFields" style="display:none">
     <label>Proxy address</label>
