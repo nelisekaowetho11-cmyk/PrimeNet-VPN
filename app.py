@@ -540,14 +540,14 @@ def save_account(method):
             payload = request.form.get("payload", "").strip()
             if len(payload) > 5000:
                 raise ValueError("Payload is too long.")
-            proxy_enabled = request.form.get("proxy_enabled") == "on"
             raw_proxy = request.form.get("proxy_address", "").strip()
             # Backward compatibility with the previous single Proxy field.
             if not raw_proxy:
                 raw_proxy = request.form.get("proxy", "").strip()
-            proxy_address = normalize_proxy(raw_proxy) if proxy_enabled and raw_proxy else ""
-            if proxy_enabled and not proxy_address:
-                raise ValueError("Enter a proxy address or turn off the optional proxy.")
+            # An enabled-but-empty optional proxy is treated as disabled.
+            # This prevents an unused proxy setting from blocking account/trial creation.
+            proxy_address = normalize_proxy(raw_proxy) if raw_proxy else ""
+            proxy_enabled = bool(proxy_address)
             try:
                 proxy_port = int(request.form.get("proxy_port", "8080") or 8080)
             except (TypeError, ValueError):
