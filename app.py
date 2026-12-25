@@ -547,7 +547,6 @@ def save_account(method):
                 "path": "", "host": "", "flow": "", "public_key": "",
                 "short_id": "", "fingerprint": "", "alpn": "",
                 "service_name": "", "method": "", "proxy": bool(proxy_address),
-                "proxy_address": proxy_address,
                 "proxy_port": 8080, "mux": request.form.get("mux") == "on",
             })
             config.update({
@@ -1721,63 +1720,127 @@ def client_status():
 
 @app.route("/api/client/usage", methods=["POST"])
 def client_usage():
+    """Idempotently account cumulative sing-box totals per tunnel session."""
     data = request.get_json(silent=True) or {}
     try:
-        device_id = normalize_device_id(data.get("device_id", ""))
+        device_id = normalize_device_id(
+            data.get("device_id") or request.headers.get("X-Device-Id", "")
+        )
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
-    token = str(
-        data.get("session_token") or
-        request.headers.get("Authorization", "").removeprefix("Bearer ")
-    ).strip()
-    if not token:
-        return jsonify({"success": False, "message": "Session token is required."}), 401
+
+    auth = str(request.headers.get("Authorization", "")).strip()
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    token = token or str(data.get("session_token") or "").strip()
+    session_id = str(data.get("session_id") or "").strip()
+    if not token or not device_id or not session_id or len(session_id) > 128:
+        return jsonify({"success": False, "message": "A valid session, device and usage session ID are required."}), 400
+
     try:
-        if "bytes_used" in data:
-            amount = int(data["bytes_used"])
-        else:
-            amount = int(data.get("bytes_sent", 0)) + int(data.get("bytes_received", 0))
-    except (ValueError, TypeError):
-        return jsonify({"success": False, "message": "Invalid traffic amount."}), 400
-    if amount <= 0 or amount > 1_000_000_000_000:
-        return jsonify({"success": False, "message": "Traffic amount is outside the allowed range."}), 400
+        upload_total = int(data.get("upload_total", -1))
+        download_total = int(data.get("download_total", -1))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "message": "Invalid cumulative traffic totals."}), 400
+    if upload_total < 0 or download_total < 0 or upload_total > 10**15 or download_total > 10**15:
+        return jsonify({"success": False, "message": "Traffic totals are outside the allowed range."}), 400
 
     with database() as connection:
-        saved = execute(
+        saved_row = execute(
             connection,
             "SELECT * FROM client_sessions WHERE session_token = ? AND device_id = ? LIMIT 1",
             (token, device_id)
         ).fetchone()
-        if not saved:
+        if not saved_row:
             return jsonify({"success": False, "message": "Invalid client session."}), 401
-        saved = as_dict(saved)
-        row = execute(connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1", (saved["account_id"],)).fetchone()
-        account = as_dict(row)
-        registered = execute(connection, "SELECT id FROM client_devices WHERE account_id = ? AND device_id = ?", (saved["account_id"], device_id)).fetchone()
-        if not account or not registered:
+        saved = as_dict(saved_row)
+        account_row = execute(
+            connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1",
+            (saved["account_id"],)
+        ).fetchone()
+        if not account_row:
+            return jsonify({"success": False, "message": "Account was not found."}), 404
+        account = as_dict(account_row)
+        registered = execute(
+            connection,
+            "SELECT id FROM client_devices WHERE account_id = ? AND device_id = ? LIMIT 1",
+            (account["id"], device_id)
+        ).fetchone()
+        if not registered:
             return jsonify({"success": False, "message": "Device/account mismatch."}), 403
-        if account_status(account) != "Active":
-            return jsonify({"success": False, "message": account_status(account)}), 403
-        execute(
+        status = account_status(account)
+        if status != "Active":
+            return jsonify({"success": False, "message": status, "blocked_reason": status}), 403
+
+        # This table is keyed by a fresh ID generated for each VPN tunnel run.
+        # Retries therefore cannot charge the same cumulative bytes twice.
+        execute(connection, """
+            CREATE TABLE IF NOT EXISTS client_usage_counters (
+                session_id TEXT PRIMARY KEY,
+                account_id BIGINT NOT NULL,
+                session_token TEXT NOT NULL,
+                upload_total BIGINT NOT NULL DEFAULT 0,
+                download_total BIGINT NOT NULL DEFAULT 0,
+                updated_at TEXT
+            )
+        """)
+        counter_row = execute(
             connection,
-            "INSERT INTO traffic_usage_events (account_id, bytes_used, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-            (account["id"], amount)
-        )
-        execute(
+            "SELECT * FROM client_usage_counters WHERE session_id = ? LIMIT 1",
+            (session_id,)
+        ).fetchone()
+        if counter_row:
+            counter = as_dict(counter_row)
+            if int(counter["account_id"]) != int(account["id"]) or counter["session_token"] != token:
+                return jsonify({"success": False, "message": "Usage session mismatch."}), 403
+            old_up = int(counter["upload_total"] or 0)
+            old_down = int(counter["download_total"] or 0)
+            # Totals must be monotonic. Ignore stale/out-of-order reports.
+            new_up = max(old_up, upload_total)
+            new_down = max(old_down, download_total)
+            delta = (new_up - old_up) + (new_down - old_down)
+            execute(connection, """
+                UPDATE client_usage_counters
+                SET upload_total = ?, download_total = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+            """, (new_up, new_down, session_id))
+        else:
+            new_up, new_down = upload_total, download_total
+            delta = new_up + new_down
+            execute(connection, """
+                INSERT INTO client_usage_counters
+                (session_id, account_id, session_token, upload_total, download_total, updated_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, (session_id, account["id"], token, new_up, new_down))
+
+        if delta > 0:
+            execute(connection,
+                "INSERT INTO traffic_usage_events (account_id, bytes_used, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                (account["id"], delta))
+            execute(connection,
+                "UPDATE accounts SET traffic_used_bytes = COALESCE(traffic_used_bytes, 0) + ? WHERE id = ?",
+                (delta, account["id"]))
+        execute(connection,
+            "UPDATE client_sessions SET last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+            (saved["id"],))
+        updated_row = execute(
             connection,
-            "UPDATE accounts SET traffic_used_bytes = COALESCE(traffic_used_bytes, 0) + ? WHERE id = ?",
-            (amount, account["id"])
-        )
-        execute(connection, "UPDATE client_sessions SET last_seen = CURRENT_TIMESTAMP WHERE id = ?", (saved["id"],))
-        updated = execute(
-            connection, "SELECT traffic_used_bytes, quota_bytes FROM accounts WHERE id = ?",
+            "SELECT traffic_used_bytes, quota_bytes FROM accounts WHERE id = ?",
             (account["id"],)
         ).fetchone()
-    used = int(updated["traffic_used_bytes"] or 0)
-    quota = int(updated["quota_bytes"] or 0)
+        updated = as_dict(updated_row)
+
+    used = int(updated.get("traffic_used_bytes") or 0)
+    quota = int(updated.get("quota_bytes") or 0)
+    reached = quota > 0 and used >= quota
     return jsonify({
-        "success": True, "traffic_used_bytes": used, "quota_bytes": quota,
-        "quota_reached": quota > 0 and used >= quota,
+        "success": True,
+        "upload_total": new_up,
+        "download_total": new_down,
+        "bytes_added": delta,
+        "traffic_used_bytes": used,
+        "quota_bytes": quota,
+        "quota_reached": reached,
+        "can_connect": not reached,
     })
 
 
