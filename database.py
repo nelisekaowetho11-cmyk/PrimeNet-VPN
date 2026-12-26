@@ -1,3 +1,4 @@
+
 import os
 import re
 import hmac
@@ -330,8 +331,6 @@ def _migrate_schema(conn):
         "last_seen": "TEXT"
     })
 
-    # Important: older client_devices tables may not have the name column.
-    # Add it with a default so existing rows remain valid.
     _add_columns(conn, "client_devices", {
         "account_id": big_type,
         "device_id": "TEXT",
@@ -617,6 +616,8 @@ def register_account_device(account_id, device_id, device_name=None):
     if not device_name:
         device_name = "Android device"
 
+    now = utc_now()
+
     with database() as conn:
         account = execute(
             conn,
@@ -630,15 +631,53 @@ def register_account_device(account_id, device_id, device_name=None):
         if str(account["status"] or "").lower() != "active":
             raise ValueError("Account is not active.")
 
+        # Find whether this phone is already registered to another account.
         existing = execute(
             conn,
-            "SELECT * FROM client_devices WHERE device_id = ? LIMIT 1",
+            """
+            SELECT * FROM client_devices
+            WHERE device_id = ?
+            LIMIT 1
+            """,
             (device_id,)
         ).fetchone()
 
         if existing and int(existing["account_id"]) != int(account_id):
-            raise ValueError("Device ID belongs to another account.")
+            old_account_id = existing["account_id"]
 
+            # Remove only this device's old registration and session.
+            execute(
+                conn,
+                """
+                DELETE FROM client_sessions
+                WHERE account_id = ? AND device_id = ?
+                """,
+                (old_account_id, device_id)
+            )
+
+            execute(
+                conn,
+                """
+                DELETE FROM client_devices
+                WHERE account_id = ? AND device_id = ?
+                """,
+                (old_account_id, device_id)
+            )
+
+            # Clear the old account's legacy device binding, if it matches.
+            execute(
+                conn,
+                """
+                UPDATE accounts
+                SET device_id = NULL,
+                    device_name = NULL,
+                    device_activated_at = NULL
+                WHERE id = ? AND device_id = ?
+                """,
+                (old_account_id, device_id)
+            )
+
+        # Handle older accounts that have a device_id but no client_devices row.
         legacy = execute(
             conn,
             """
@@ -650,7 +689,28 @@ def register_account_device(account_id, device_id, device_name=None):
         ).fetchone()
 
         if legacy:
-            raise ValueError("Device ID belongs to another account.")
+            old_account_id = legacy["id"]
+
+            execute(
+                conn,
+                """
+                DELETE FROM client_sessions
+                WHERE account_id = ? AND device_id = ?
+                """,
+                (old_account_id, device_id)
+            )
+
+            execute(
+                conn,
+                """
+                UPDATE accounts
+                SET device_id = NULL,
+                    device_name = NULL,
+                    device_activated_at = NULL
+                WHERE id = ? AND device_id = ?
+                """,
+                (old_account_id, device_id)
+            )
 
         registered = execute(
             conn,
@@ -661,12 +721,14 @@ def register_account_device(account_id, device_id, device_name=None):
             (account_id, device_id)
         ).fetchone()
 
-        now = utc_now()
-
         if not registered:
             count = execute(
                 conn,
-                "SELECT COUNT(*) AS total FROM client_devices WHERE account_id = ?",
+                """
+                SELECT COUNT(*) AS total
+                FROM client_devices
+                WHERE account_id = ?
+                """,
                 (account_id,)
             ).fetchone()["total"]
 
@@ -695,6 +757,7 @@ def register_account_device(account_id, device_id, device_name=None):
                 values.append(now)
 
             placeholders = ", ".join(["?"] * len(fields))
+
             execute(
                 conn,
                 f"""
@@ -722,6 +785,7 @@ def register_account_device(account_id, device_id, device_name=None):
 
             if updates:
                 params.extend([account_id, device_id])
+
                 execute(
                     conn,
                     f"""
@@ -736,8 +800,8 @@ def register_account_device(account_id, device_id, device_name=None):
             conn,
             """
             UPDATE accounts
-            SET device_id = COALESCE(device_id, ?),
-                device_name = COALESCE(?, device_name),
+            SET device_id = ?,
+                device_name = ?,
                 device_activated_at = COALESCE(device_activated_at, ?)
             WHERE id = ?
             """,
@@ -759,13 +823,19 @@ def release_account_device(account_id, device_id):
     with database() as conn:
         execute(
             conn,
-            "DELETE FROM client_sessions WHERE account_id = ? AND device_id = ?",
+            """
+            DELETE FROM client_sessions
+            WHERE account_id = ? AND device_id = ?
+            """,
             (account_id, device_id)
         )
 
         result = execute(
             conn,
-            "DELETE FROM client_devices WHERE account_id = ? AND device_id = ?",
+            """
+            DELETE FROM client_devices
+            WHERE account_id = ? AND device_id = ?
+            """,
             (account_id, device_id)
         )
 
@@ -799,6 +869,7 @@ def list_account_devices(account_id):
 
 def create_client_session(account_id, device_id, device_name=None):
     register_account_device(account_id, device_id, device_name)
+
     token = secrets.token_urlsafe(48)
     now = utc_now()
 
@@ -890,6 +961,7 @@ def record_traffic_usage(account_id, bytes_used):
 
 def format_bytes(value):
     size = float(max(0, int(value or 0)))
+
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
             return f"{size:.2f} {unit}"
