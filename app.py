@@ -404,8 +404,7 @@ def parse_json_config(raw_json):
         mux_value = data.get("mux", False)
         if isinstance(mux_value, dict):
             mux_value = mux_value.get("enabled", False)
-        normalized = dict(data)
-        normalized.update({
+        return make_config({
             "protocol": protocol,
             "server": data.get("server") or data.get("address") or data.get("add"),
             "port": data.get("port"),
@@ -420,14 +419,9 @@ def parse_json_config(raw_json):
             "fingerprint": data.get("fingerprint", data.get("fp", "")),
             "alpn": data.get("alpn", ""),
             "service_name": data.get("service_name", data.get("serviceName", "")),
-            "method": data.get("method", ""), "proxy": data.get("proxy", False),
-            "proxy_address": data.get("proxy_address", ""),
-            "proxy_port": data.get("proxy_port", 8080),
-            "proxy_username": data.get("proxy_username", ""),
-            "proxy_password": data.get("proxy_password", ""),
-            "payload": data.get("payload", ""), "mux": mux_value,
+            "method": data.get("method", ""), "proxy": bool(data.get("proxy", False)),
+            "proxy_port": data.get("proxy_port", 8080), "mux": bool(mux_value),
         })
-        return make_config(normalized)
 
     outbounds = data.get("outbounds", [])
     if not isinstance(outbounds, list) or not outbounds:
@@ -1489,16 +1483,30 @@ def client_trial_activate():
     if status != "Active":
         return jsonify({"success": False, "message": status}), 403
 
+    device_name = str(data.get("device_name") or "").strip()[:120] or None
+
+    # The database helper transfers this Device ID from its previous account
+    # when the customer activates a different valid trial code on the same phone.
+    # It also enforces the new account's device limit and clears the old session.
     try:
-        register_account_device(account["id"], device_id, str(data.get("device_name") or "")[:120] or None)
+        register_account_device(account["id"], device_id, device_name)
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 403
+    except Exception:
+        app.logger.exception("Could not register device during trial activation")
+        return jsonify({"success": False, "message": "The device could not be registered. Please try again."}), 500
 
-    # Issue the client session during activation so the Android app can
-    # immediately call /api/client/session without a second activation step.
+    # Issue a fresh session for this activation. Remove any older session for
+    # this same account/device pair so the app uses the newly activated trial.
     token = secrets.token_urlsafe(48)
     try:
         with database() as connection:
+            execute(
+                connection,
+                """DELETE FROM client_sessions
+                   WHERE account_id = ? AND device_id = ?""",
+                (account["id"], device_id)
+            )
             execute(
                 connection,
                 """INSERT INTO client_sessions
@@ -1512,7 +1520,7 @@ def client_trial_activate():
                    SET device_name = COALESCE(?, device_name),
                        last_seen = CURRENT_TIMESTAMP
                    WHERE account_id = ? AND device_id = ?""",
-                (str(data.get("device_name") or "")[:120] or None, account["id"], device_id)
+                (device_name, account["id"], device_id)
             )
     except Exception:
         app.logger.exception("Could not create client session during trial activation")
@@ -1640,9 +1648,6 @@ def client_session():
 
         try:
             config = json.loads(account.get("config_json") or "{}")
-            # Normalize legacy saved profiles without changing any panel form fields.
-            # This also ensures proxy credentials and payload fields reach the client.
-            config = make_config(config)
         except (ValueError, TypeError):
             app.logger.exception("Invalid stored VPN configuration for account %s", account["id"])
             return jsonify({"success": False, "message": "Stored VPN configuration is invalid."}), 500
