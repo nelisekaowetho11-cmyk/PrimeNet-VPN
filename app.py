@@ -1,8 +1,7 @@
 import os
 import json
 import secrets
-from datetime import datetime, date, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, date, timedelta
 from functools import wraps
 from html import escape
 
@@ -26,8 +25,6 @@ register_account_device = db_module.register_account_device
 release_account_device = db_module.release_account_device
 import vpn_config as vpn_config_module
 from vpn_config import make_config, decode_config, bytes_from_form, format_bytes
-
-SAST = ZoneInfo("Africa/Johannesburg")
 
 
 # =========================================================
@@ -194,17 +191,8 @@ def list_admins(connection):
 
 def deactivate_admin(connection, admin_id, acting_owner_id):
     if int(admin_id) == int(acting_owner_id):
-        raise ValueError("You cannot dismiss your own account.")
-    target = get_admin_by_id(connection, admin_id)
-    if not target:
-        raise ValueError("Administrator not found.")
-    if str(target["role"]).lower() == "owner":
-        raise ValueError("Owner accounts are protected and cannot be dismissed.")
-    execute(
-        connection,
-        "UPDATE admins SET is_active = 0, session_version = COALESCE(session_version, 0) + 1 WHERE id = ? AND role != 'owner'",
-        (admin_id,)
-    )
+        raise ValueError("The owner account cannot be dismissed.")
+    execute(connection, "UPDATE admins SET is_active = 0, session_version = COALESCE(session_version, 0) + 1 WHERE id = ? AND role != 'owner'", (admin_id,))
 
 
 def find_account_by_device_id(connection, device_id):
@@ -271,21 +259,13 @@ def check_csrf():
     return bool(expected) and secrets.compare_digest(supplied, expected)
 
 
-def parse_expiry(value, time_value=""):
-    """Parse panel expiry as a South African Standard Time timestamp."""
+def parse_expiry(value):
     if not value:
-        if str(time_value or "").strip():
-            raise ValueError("Choose an expiry date when setting an expiry time.")
         return None
     try:
-        expiry_date = datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
-        raw_time = str(time_value or "").strip()
-        # A date without a time keeps the old date-only behavior: it ends
-        # at the end of that day in South African Standard Time.
-        expiry_time = datetime.strptime(raw_time, "%H:%M").time() if raw_time else time(23, 59, 59)
-        return datetime.combine(expiry_date, expiry_time).replace(tzinfo=SAST)
+        return datetime.strptime(value, "%Y-%m-%d").date()
     except ValueError:
-        raise ValueError("Enter a valid expiry date and time.")
+        raise ValueError("Invalid expiry date.")
 
 
 def account_status(account):
@@ -298,18 +278,9 @@ def account_status(account):
     expiry = account.get("expires")
     if expiry:
         try:
-            raw_expiry = str(expiry).strip()
-            if len(raw_expiry) == 10:
-                # Legacy date-only rows expire at the end of that SAST day.
-                expiry_date = date.fromisoformat(raw_expiry)
-                expiry_at = datetime.combine(expiry_date, time(23, 59, 59)).replace(tzinfo=SAST)
-            else:
-                expiry_at = datetime.fromisoformat(raw_expiry)
-            if expiry_at.tzinfo is None:
-                expiry_at = expiry_at.replace(tzinfo=SAST)
-            if datetime.now(SAST) >= expiry_at.astimezone(SAST):
-                return "Ended"
-        except (TypeError, ValueError):
+            if date.fromisoformat(str(expiry)[:10]) < date.today():
+                return "Expired"
+        except ValueError:
             return "Invalid expiry"
     quota = int(account.get("quota_bytes") or 0)
     used = int(account.get("traffic_used_bytes") or 0)
@@ -527,8 +498,8 @@ def save_account(method):
         return redirect(request.path)
     try:
         raw_device_id = str(request.form.get("device_id", "")).strip()
-        # Blank means unbound at creation; the first customer activation may
-        # register the device later. Do not pass an empty value to validators.
+        # A supplied Device ID binds this account to one exact phone.
+        # Blank means a shared account: any app device may register on first refresh.
         device_id = normalize_device_id(raw_device_id) if raw_device_id else None
         custom_message = str(request.form.get("custom_message", "")).strip()
         if len(custom_message) > 4000:
@@ -536,7 +507,7 @@ def save_account(method):
         visible_name = request.form.get("visible_name", "").strip()
         if not visible_name or len(visible_name) > 100:
             raise ValueError("Enter an account visible name (maximum 100 characters).")
-        expiry = parse_expiry(request.form.get("expires", ""), request.form.get("expiry_time", ""))
+        expiry = parse_expiry(request.form.get("expires", ""))
         quota = bytes_from_form(request.form.get("quota", "0"), request.form.get("quota_unit", "GB"))
         ip_limit = int(request.form.get("ip_limit", "0"))
         account_limit = int(request.form.get("account_limit", "1"))
@@ -544,6 +515,8 @@ def save_account(method):
             raise ValueError("IP limit cannot be negative.")
         if not 1 <= account_limit <= 100:
             raise ValueError("Trial code import limit must be between 1 and 100 unique devices.")
+        if not device_id:
+            account_limit = 100
 
         if method == "Clipboard":
             link = request.form.get("config_link", "").strip()
@@ -823,9 +796,9 @@ CLIPBOARD_TEMPLATE = r"""
 <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
 <h2>VPN Account Link</h2><label>Paste Account Link</label><textarea name="config_link" required placeholder="vless://, vmess://, trojan:// or ss://"></textarea>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100" placeholder="Example: MTN PREMIUM">
-<label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to let the first customer device register"><label>Device Name (optional)</label><input name="device_name" placeholder="Customer device">
+<label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to allow any PrimeNet device"><label>Device Name (optional)</label><input name="device_name" placeholder="Customer device">
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
-<div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Expiry Time (SAST)</label><input type="time" name="expiry_time"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
+<div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <p class="muted small">A quota of 0 means unlimited. An empty expiry date means no expiry.</p><button>ACTIVATE ACCOUNT</button></form></div>
@@ -854,9 +827,9 @@ MANUAL_TEMPLATE = r"""
 <label style="display:flex;align-items:center;gap:10px"><input type="checkbox" name="mux" style="width:auto;margin:0"> Enable MUX</label>
 <div class="notice">Proxy is saved with port 8080. If only a hostname is entered, :8080 is added. For Trojan, enter its password in the UUID field.</div>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
-<label>Customer Device ID (optional)</label><input name="device_id"><label>Device Name (optional)</label><input name="device_name">
+<label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to allow any PrimeNet device"><label>Device Name (optional)</label><input name="device_name">
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
-<div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Expiry Time (SAST)</label><input type="time" name="expiry_time"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
+<div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
 <div><label>Limit Unit</label><select name="quota_unit"><option>B</option><option>KB</option><option>MB</option><option selected>GB</option><option>TB</option></select></div>
 <div><label>IP Limit (0 = unlimited)</label><input type="number" name="ip_limit" min="0" value="0"></div><div><label>Maximum Trial Code Imports (unique devices)</label><input type="number" name="account_limit" min="1" max="100" value="1"></div></div>
 <button>ACTIVATE ACCOUNT</button></form></div>
@@ -877,7 +850,7 @@ JSON_TEMPLATE = r"""
 <div class="card"><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}">
 <label>JSON Configuration</label><textarea class="json-box" name="config_json" required placeholder="Paste complete JSON configuration"></textarea>
 <h2>Account Information</h2><label>Account Visible Name</label><input name="visible_name" required maxlength="100">
-<div class="form-grid"><div><label>Expiry Date</label><input type="date" name="expires"></div><div><label>Expiry Time (SAST)</label><input type="time" name="expiry_time"></div></div><label>Customer Device ID (optional)</label><input name="device_id">
+<label>Expiry Date</label><input type="date" name="expires"><label>Customer Device ID (optional)</label><input name="device_id" placeholder="Leave blank to allow any PrimeNet device">
 <label>Device Name (optional)</label><input name="device_name">
 <label>Custom Message to Customer</label><textarea name="custom_message" maxlength="4000" placeholder="Write a message for this customer (optional)"></textarea>
 <div class="form-grid"><div><label>Data Limit</label><input type="number" name="quota" min="0" step="any" value="0"></div>
@@ -1034,7 +1007,7 @@ def account_detail(account_id):
 <div class="card"><h2>Add More Data</h2><p class="muted">Added data increases the assigned quota. An unlimited account becomes limited when data is added.</p>
 <form method="post" action="{{ url_for('add_account_quota', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Additional Data</label><input type="number" name="amount" min="0.000001" step="any" required><label>Unit</label><select name="unit"><option>B</option><option>KB</option><option>MB</option><option>GB</option><option>TB</option></select><button>ADD DATA</button></form></div>
 <div class="card"><h2>Account Controls</h2>
-<form method="post" action="{{ url_for('renew_account', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>New Expiry Date</label><input type="date" name="expires" required><label>New Expiry Time (SAST)</label><input type="time" name="expiry_time"><button>RENEW ACCOUNT</button></form><hr style="border-color:#263e5d;margin:22px 0">
+<form method="post" action="{{ url_for('renew_account', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>New Expiry Date</label><input type="date" name="expires" required><button>RENEW ACCOUNT</button></form><hr style="border-color:#263e5d;margin:22px 0">
 <form method="post" action="{{ url_for('reset_quota', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary">RESET TRAFFIC USAGE</button></form><hr style="border-color:#263e5d;margin:22px 0">
 <form method="post" action="{{ url_for('toggle_account', account_id=a.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="{{ 'danger' if a.stored_status == 'Active' else 'secondary' }}">{{ 'DISABLE ACCOUNT' if a.stored_status == 'Active' else 'ENABLE ACCOUNT' }}</button></form></div>
 <a class="button secondary" href="{{ url_for('accounts_page') }}">BACK TO ACCOUNTS</a>
@@ -1077,7 +1050,7 @@ def renew_account(account_id):
         flash("Invalid request.", "error")
         return account_redirect(account_id)
     try:
-        expiry = parse_expiry(request.form.get("expires"), request.form.get("expiry_time", ""))
+        expiry = parse_expiry(request.form.get("expires"))
         if not expiry:
             raise ValueError("Choose an expiry date.")
         with database() as connection:
@@ -1246,9 +1219,6 @@ def administrators():
         try:
             username = request.form.get("username", "").strip()
             password = request.form.get("password", "")
-            new_role = str(request.form.get("role", "admin")).strip().lower()
-            if new_role not in ("admin", "owner"):
-                raise ValueError("Choose Administrator or Owner.")
             if len(username) < 3 or len(username) > 60:
                 raise ValueError("Username must be between 3 and 60 characters.")
             if len(password) < 8:
@@ -1266,11 +1236,11 @@ def administrators():
                 hashed_password = password_hash(password)
                 execute(
                     connection,
-                    "INSERT INTO admins (username, password, password_hash, role, is_active, session_version, avatar_id) VALUES (?, ?, ?, ?, 1, 0, ?)",
-                    (username, hashed_password, hashed_password, new_role, OWNER_AVATAR_ID if new_role == "owner" else None)
+                    "INSERT INTO admins (username, password, password_hash, role, is_active, session_version, avatar_id) VALUES (?, ?, ?, 'admin', 1, 0, NULL)",
+                    (username, hashed_password, hashed_password)
                 )
                 created = as_dict(get_admin_by_username(connection, username))
-                if created and new_role == "admin":
+                if created:
                     available = ["1", "2", "3", "4", "6", "7", "8", "9", "10"]
                     assigned = {
                         str(row.get("avatar_id")) for row in
@@ -1280,7 +1250,7 @@ def administrators():
                     unused = [avatar_id for avatar_id in available if avatar_id not in assigned]
                     chosen = unused[0] if unused else available[(len(assigned)) % len(available)]
                     execute(connection, "UPDATE admins SET avatar_id = ? WHERE id = ?", (chosen, created["id"]))
-            flash(("Owner" if new_role == "owner" else "Administrator") + " created successfully.", "success")
+            flash("Administrator created successfully.", "success")
         except Exception as exc:
             flash(str(exc), "error")
         return redirect(url_for("administrators"))
@@ -1292,7 +1262,7 @@ def administrators():
         item["avatar_image"] = AVATAR_BY_ID.get(avatar_id, AVATARS[0])["image"]
     content = render_content(r"""
 <h1>Administrators</h1><p class="muted">This page is visible and accessible only to the Owner.</p>
-<div class="card"><h2>＋ Add Administrator / Owner</h2><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Account Role</label><select name="role"><option value="admin" selected>Administrator</option><option value="owner">Owner</option></select><label>Username</label><input name="username" required minlength="3" maxlength="60"><label>Password</label><input type="password" name="password" required minlength="8"><button>CREATE ACCOUNT</button></form></div>
+<div class="card"><h2>＋ Add Administrator</h2><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Username</label><input name="username" required minlength="3" maxlength="60"><label>Password</label><input type="password" name="password" required minlength="8"><button>ADD ADMINISTRATOR</button></form></div>
 <div class="card"><h2>Administrator Accounts</h2><div class="table-wrap"><table><thead><tr><th>Avatar</th><th>Username</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody>
 {% for item in admins %}<tr><td><img class="avatar" style="width:42px;height:42px;min-width:42px" src="{{ item.avatar_image }}" alt="Avatar"></td><td>{{ item.username }}</td><td>{{ item.role|upper }}</td><td>{{ 'Active' if item.is_active else 'Dismissed' }}</td><td>
 {% if item.role != 'owner' and item.is_active %}<form method="post" action="{{ url_for('administrator_deactivate', admin_id=item.id) }}" onsubmit="return confirm('Dismiss this administrator? They will be logged out and cannot log in.');"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="danger">DISMISS ACCOUNT</button></form>
@@ -1511,6 +1481,10 @@ def client_trial_activate():
     if not device_id:
         return jsonify({"success": False, "message": "A valid Device ID is required."}), 400
 
+    assigned_device_id = normalize_device_id(account.get("device_id") or "")
+    if assigned_device_id and assigned_device_id != device_id:
+        return jsonify({"success": False, "message": "This account is assigned to a different Device ID."}), 403
+
     status = account_status(account)
     if status != "Active":
         return jsonify({"success": False, "message": status}), 403
@@ -1641,27 +1615,95 @@ def client_session():
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
 
-    if not token:
-        return jsonify({"success": False, "message": "Session token is required."}), 401
     if not device_id:
         return jsonify({"success": False, "message": "Device ID is required."}), 400
 
     with database() as connection:
-        saved_row = execute(
-            connection,
-            """SELECT * FROM client_sessions
-               WHERE session_token = ? AND device_id = ? LIMIT 1""",
-            (token, device_id)
-        ).fetchone()
-        if not saved_row:
-            return jsonify({"success": False, "message": "Invalid client session."}), 401
+        if token:
+            saved_row = execute(
+                connection,
+                """SELECT * FROM client_sessions
+                   WHERE session_token = ? AND device_id = ? LIMIT 1""",
+                (token, device_id)
+            ).fetchone()
+            if not saved_row:
+                return jsonify({"success": False, "message": "Invalid client session."}), 401
+            saved = as_dict(saved_row)
+            account_row = execute(
+                connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1",
+                (saved["account_id"],)
+            ).fetchone()
+            account = as_dict(account_row)
+        else:
+            # Automatic activation on refresh. Prefer an exact Device ID assignment.
+            account_row = find_account_by_device_id(connection, device_id)
+            account = as_dict(account_row)
+            shared_mode = False
+            if not account:
+                # A blank Device ID creates a shared account. It must be unique so
+                # the app can identify it without asking the customer for a code.
+                shared_rows = execute(
+                    connection,
+                    "SELECT * FROM accounts WHERE (device_id IS NULL OR TRIM(device_id) = '') AND status = 'Active' ORDER BY id DESC LIMIT 2"
+                ).fetchall()
+                if len(shared_rows) > 1:
+                    return jsonify({"success": False, "message": "More than one shared account is active. Keep only one active account with a blank Device ID for automatic activation."}), 409
+                if not shared_rows:
+                    return jsonify({"success": False, "message": "This Device ID has not been activated by the panel."}), 404
+                account = as_dict(shared_rows[0])
+                shared_mode = True
+                # Register this device against the shared account. The shared
+                # account uses the same quota and expiry across all registered devices.
+                try:
+                    register_account_device(account["id"], device_id, str(data.get("device_name") or request.headers.get("X-Device-Name") or "Android device")[:120])
+                except ValueError as exc:
+                    return jsonify({"success": False, "message": str(exc)}), 403
+                except Exception:
+                    app.logger.exception("Could not register device on shared account")
+                    return jsonify({"success": False, "message": "Could not register this device on the shared account."}), 500
 
-        saved = as_dict(saved_row)
-        account_row = execute(
-            connection, "SELECT * FROM accounts WHERE id = ? LIMIT 1",
-            (saved["account_id"],)
-        ).fetchone()
-        account = as_dict(account_row)
+            if not shared_mode and normalize_device_id(account.get("device_id") or "") and normalize_device_id(account.get("device_id") or "") != device_id:
+                return jsonify({"success": False, "message": "This account is assigned to a different Device ID."}), 403
+
+            direct_device = execute(
+                connection,
+                """SELECT id FROM client_devices
+                   WHERE account_id = ? AND device_id = ? LIMIT 1""",
+                (account["id"], device_id)
+            ).fetchone()
+            if not direct_device:
+                return jsonify({"success": False, "message": "This Device ID is not registered to the account."}), 403
+
+            direct_status = account_status(account)
+            if direct_status != "Active":
+                return jsonify({"success": False, "message": direct_status, "status": direct_status}), 403
+
+            saved_row = execute(
+                connection,
+                """SELECT * FROM client_sessions
+                   WHERE account_id = ? AND device_id = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (account["id"], device_id)
+            ).fetchone()
+            if saved_row:
+                saved = as_dict(saved_row)
+                token = saved["session_token"]
+            else:
+                token = secrets.token_urlsafe(48)
+                execute(
+                    connection,
+                    """INSERT INTO client_sessions
+                       (account_id, session_token, device_id, created_at, last_seen)
+                       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                    (account["id"], token, device_id)
+                )
+                saved_row = execute(
+                    connection,
+                    """SELECT * FROM client_sessions
+                       WHERE session_token = ? AND device_id = ? LIMIT 1""",
+                    (token, device_id)
+                ).fetchone()
+                saved = as_dict(saved_row)
         if not account:
             return jsonify({"success": False, "message": "Account was not found."}), 404
 
@@ -1676,8 +1718,7 @@ def client_session():
 
         status = account_status(account)
         if status != "Active":
-            execute(connection, "DELETE FROM client_sessions WHERE account_id = ?", (account["id"],))
-            return jsonify({"success": False, "message": status, "status": status, "can_connect": False}), 403
+            return jsonify({"success": False, "message": status, "status": status}), 403
 
         try:
             config = json.loads(account.get("config_json") or "{}")
@@ -1715,6 +1756,7 @@ def client_session():
     return jsonify({
         "success": True,
         "message": "Session is active.",
+        "session_token": token,
         "status": status,
         "profile": {
             "status": status,
@@ -1816,8 +1858,7 @@ def client_usage():
             return jsonify({"success": False, "message": "Device/account mismatch."}), 403
         status = account_status(account)
         if status != "Active":
-            execute(connection, "DELETE FROM client_sessions WHERE account_id = ?", (account["id"],))
-            return jsonify({"success": False, "message": status, "blocked_reason": status, "can_connect": False}), 403
+            return jsonify({"success": False, "message": status, "blocked_reason": status}), 403
 
         # This table is keyed by a fresh ID generated for each VPN tunnel run.
         # Retries therefore cannot charge the same cumulative bytes twice.
